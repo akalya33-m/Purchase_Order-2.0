@@ -19,9 +19,10 @@
 
       <!-- EXISTING CUSTOMER FORM -->
       <div v-if="customerType === 'existing'" class="form-section">
-        <label>Enter Your Customer ID:</label>
+        <label>Enter Your Customer ID and Name:</label>
         <div class="form-row">
           <input v-model="existingId" placeholder="e.g. CUST-1001" />
+          <input v-model="existingName" placeholder="Full Name" />
           <button class="btn-primary" @click="handleVerifyExisting">Verify & Proceed</button>
         </div>
       </div>
@@ -33,7 +34,8 @@
           <input v-model="newCust.name" placeholder="Full Name *" />
           <input v-model="newCust.email" placeholder="Email Address (for receipts) *" />
           <input v-model="newCust.gst_number" placeholder="Govt GST Number (Optional for B2B)" />
-          <textarea v-model="newCust.address" placeholder="Billing Address"></textarea>
+          <textarea v-model="newCust.address" placeholder="House Address 1"></textarea>
+          <textarea v-model="newCust.address2" placeholder="House Address 2 (Optional)"></textarea>
         </div>
         <button class="btn-success" @click="handleRegisterNew">Register & Get Customer ID</button>
       </div>
@@ -47,12 +49,41 @@
         <h3>Step 2: Upload Order Slip</h3>
         <span class="badge">Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})</span>
       </div>
+      <div v-if="customerAddresses.length" class="form-section">
+        <label for="delivery-address">Invoice delivery address:</label>
+        <select id="delivery-address" v-model="selectedAddress">
+          <option v-for="address in customerAddresses" :key="address" :value="address">{{ address }}</option>
+        </select>
+      </div>
 
       <div class="upload-zone">
         <input type="file" @change="onFileSelected" accept="image/*" />
         <button :disabled="!selectedFile || loading" class="btn-success" @click="scanSlip">
           {{ loading ? 'Running OCR Scan...' : 'Extract Slip Items' }}
         </button>
+      </div>
+
+      <div v-if="ocrMetrics" class="ocr-metrics">
+        <span>Extraction: {{ ocrMetrics.extractionPercentage.toFixed(2) }}%</span>
+        <span>Confidence: {{ ocrMetrics.confidence.toFixed(2) }}%</span>
+      </div>
+
+      <div v-if="extractedItems.length > 0" class="extraction-review">
+        <h4>Extracted Items and Matching Results</h4>
+        <table class="styled-table">
+          <thead>
+            <tr><th>Extracted Text</th><th>Quantity</th><th>Result</th><th>Matched Catalog Item</th><th>Source</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(item, idx) in extractedItems" :key="idx">
+              <td>{{ item.extracted_name }}</td>
+              <td>{{ item.requested_qty }}</td>
+              <td>{{ item.status }}</td>
+              <td>{{ item.godown_item || 'Needs human decision' }}</td>
+              <td>{{ item.match_source || 'human review' }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <!-- Human in the Loop Resolution Section -->
@@ -74,11 +105,27 @@
           </div>
         </div>
       </div>
+
+      <div v-if="extractedItems.length > 0 && unresolvedItems.length === 0" class="next-bar">
+        <span>All extracted items were matched automatically.</span>
+        <button class="btn-success" @click="step = 3">Next: Review Billing</button>
+      </div>
     </div>
 
     <!-- Step 3: Interactive Pre-Billing Cart -->
     <div v-if="step === 3" class="step-container">
       <h3>Step 3: Pre-Billing Review & Stock Synchronization</h3>
+      <div class="catalog-search">
+        <label for="catalog-search">Add an item from the catalog</label>
+        <input id="catalog-search" v-model="catalogSearch" placeholder="Search items by name" autocomplete="off" />
+        <div v-if="catalogSearch.trim()" class="catalog-results">
+          <p v-if="filteredCatalog.length === 0">No matching items in available stock.</p>
+          <div v-for="stockItem in filteredCatalog" :key="stockItem.id" class="catalog-result">
+            <span>{{ stockItem.item }} <small>Available: {{ stockItem.quantity }} | ₹{{ stockItem.price }}</small></span>
+            <button class="btn-primary" @click="addCatalogItem(stockItem)">Add</button>
+          </div>
+        </div>
+      </div>
       <table class="styled-table">
         <thead>
           <tr>
@@ -110,6 +157,7 @@
           {{ loading ? 'Finalizing...' : 'Generate Bill & Send Receipt' }}
         </button>
       </div>
+      <p v-if="error" class="error-banner">{{ error }}</p>
     </div>
   </div>
 </template>
@@ -122,38 +170,61 @@ export default {
       step: 1,
       customerType: 'existing',
       existingId: '',
-      newCust: { name: '', email: '', gst_number: '', address: '' },
+      existingName: '',
+      newCust: { name: '', email: '', gst_number: '', address: '', address2: '' },
       verifiedCustomer: null,
+      selectedAddress: '',
+      catalogSearch: '',
       error: null,
       selectedFile: null,
       loading: false,
       cart: [],
+      extractedItems: [],
+      ocrMetrics: null,
       unresolvedItems: [],
       godownCatalog: [],
       editLogs: []
     }
   },
   computed: {
+    customerAddresses() {
+      return this.verifiedCustomer
+        ? [this.verifiedCustomer.address, this.verifiedCustomer.address2].filter(address => address && address.trim())
+        : [];
+    },
+    filteredCatalog() {
+      const search = this.catalogSearch.trim().toLocaleLowerCase();
+      if (!search) return [];
+      return this.godownCatalog.filter(item => item.item.toLocaleLowerCase().includes(search));
+    },
     grandTotal() {
       return this.cart.reduce((sum, r) => sum + (r.quantity * r.unit_price * (1 + r.gst_percentage / 100)), 0);
     }
   },
   methods: {
+    async readResponse(res) {
+      const text = await res.text();
+      try {
+        return text ? JSON.parse(text) : {};
+      } catch {
+        throw new Error(text || `Request failed with status ${res.status}`);
+      }
+    },
     async handleVerifyExisting() {
-      if (!this.existingId) return this.error = "Please enter your Customer ID.";
-      this.existingId = this.existingId.trim().toUpperCase();
+      if (!this.existingId.trim() || !this.existingName.trim()) return this.error = "Please enter your Customer ID and name.";
       this.error = null;
 
       try {
         const res = await fetch('/api/customer/verify-or-register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_new: false, customer_id: this.existingId })
+          body: JSON.stringify({ is_new: false, customer_id: this.existingId, name: this.existingName })
         });
-        const data = await res.json();
+        const data = await this.readResponse(res);
         if (!res.ok) throw new Error(data.detail || "Verification failed");
 
         this.verifiedCustomer = data.customer;
+        this.selectedAddress = data.customer.address || data.customer.address2 || '';
         this.step = 2;
       } catch (err) {
         this.error = err.message;
@@ -171,11 +242,14 @@ export default {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ is_new: true, ...this.newCust })
         });
-        const data = await res.json();
+        const data = await this.readResponse(res);
         if (!res.ok) throw new Error(data.detail || "Registration failed");
 
-        alert(`Registration successful! Your Customer ID is: ${data.customer.id}`);
+        alert(data.is_new
+          ? `Registration successful! Your Customer ID is: ${data.customer.id}`
+          : (data.message || `Customer profile found. Your Customer ID is: ${data.customer.id}`));
         this.verifiedCustomer = data.customer;
+        this.selectedAddress = data.customer.address || data.customer.address2 || '';
         this.step = 2;
       } catch (err) {
         this.error = err.message;
@@ -190,8 +264,13 @@ export default {
       const res = await fetch('/api/ocr/scan', { method: 'POST', body: formData });
       const data = await res.json();
       
-      this.godownCatalog = data.available_godown_catalog;
-      this.cart = data.extracted_items
+      this.extractedItems = data.extracted_items || [];
+      this.ocrMetrics = {
+        extractionPercentage: Number(data.extraction_percentage || 0),
+        confidence: Number(data.ocr_confidence || 0) * 100
+      };
+      this.godownCatalog = data.available_godown_catalog || [];
+      this.cart = this.extractedItems
         .filter(i => i.status === 'MATCHED')
         .map(i => ({
           item_name: i.godown_item,
@@ -201,9 +280,8 @@ export default {
           original_qty: i.requested_qty
         }));
       
-      this.unresolvedItems = data.extracted_items.filter(i => i.status === 'UNRESOLVED');
+      this.unresolvedItems = this.extractedItems.filter(i => i.status === 'UNRESOLVED');
       this.loading = false;
-      if (this.unresolvedItems.length === 0) this.step = 3;
     },
     applyReplacement(item, idx) {
       const g = item.selectedReplacement;
@@ -221,6 +299,26 @@ export default {
       this.unresolvedItems.splice(idx, 1);
       if (this.unresolvedItems.length === 0) this.step = 3;
     },
+    addCatalogItem(stockItem) {
+      const existingRow = this.cart.find(row => row.item_name.toLocaleLowerCase() === stockItem.item.toLocaleLowerCase());
+      if (existingRow) {
+        if (existingRow.quantity >= stockItem.quantity) {
+          this.error = `Only ${stockItem.quantity} units of ${stockItem.item} are available.`;
+          return;
+        }
+        existingRow.quantity += 1;
+        this.onQuantityChange(existingRow);
+      } else {
+        this.cart.push({
+          item_name: stockItem.item,
+          quantity: 1,
+          unit_price: Number(stockItem.price),
+          gst_percentage: Number(stockItem.gst_percentage),
+          original_qty: 1
+        });
+      }
+      this.error = null;
+    },
     onQuantityChange(row) {
       this.editLogs.push({
         edit_stage: 'PRE_BILLING',
@@ -235,24 +333,38 @@ export default {
     },
     removeFromCart(idx) { this.cart.splice(idx, 1); },
     async finalizeInvoice() {
+      if (!this.cart.length) {
+        this.error = 'Add at least one item before generating the bill.';
+        return;
+      }
+
       this.loading = true;
+      this.error = null;
       const payload = {
         customer_id: this.verifiedCustomer.id,
+        delivery_address: this.selectedAddress,
         items: this.cart,
         edit_logs: this.editLogs
       };
 
-      const res = await fetch('/api/order/finalize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      this.loading = false;
-      if (res.ok) {
-        alert(`Invoice #${data.bill_number} generated successfully! Receipt sent via Email.`);
+      try {
+        const res = await fetch('/api/order/finalize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await this.readResponse(res);
+        if (!res.ok) throw new Error(data.detail || 'Failed to generate the bill.');
+
+        alert(data.email_sent
+          ? `Invoice #${data.bill_number} generated successfully! Receipt sent via email.`
+          : `Invoice #${data.bill_number} generated successfully, but the receipt email could not be sent.`);
         this.step = 1;
         this.cart = [];
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
       }
     }
   }
@@ -267,6 +379,14 @@ export default {
 .grid-form input, .grid-form textarea { padding: 10px; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #fff; }
 .form-row { display: flex; gap: 12px; margin-top: 10px; }
 .form-row input { flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: #1e293b; color: #fff; }
+.catalog-search { margin: 18px 0; max-width: 560px; }
+.catalog-search label { display: block; margin-bottom: 8px; }
+.catalog-search > input { width: 100%; padding: 12px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); background: #1e293b; color: #fff; }
+.catalog-results { margin-top: 6px; max-height: 240px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; background: #172235; }
+.catalog-result { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 12px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.catalog-result:last-child { border-bottom: 0; }
+.catalog-result small { display: block; margin-top: 3px; color: #94a3b8; }
+.catalog-results > p { padding: 12px; color: #cbd5e1; }
 .error-banner { margin-top: 15px; color: #ef4444; font-weight: 500; }
 .btn-primary { background: #2563eb; color: #fff; padding: 10px 20px; border-radius: 8px; border: none; cursor: pointer; }
 .btn-success { background: #16a34a; color: #fff; padding: 10px 20px; border-radius: 8px; border: none; cursor: pointer; }
@@ -280,6 +400,7 @@ export default {
 .styled-table th, .styled-table td { padding: 12px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: left; }
 .styled-table input { width: 70px; padding: 6px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; }
 .total-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
+.next-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .badge { background: #3b82f6; padding: 4px 8px; border-radius: 4px; font-size: 0.85rem; }
 .upload-zone { margin: 20px 0; display: flex; gap: 12px; }
 </style>

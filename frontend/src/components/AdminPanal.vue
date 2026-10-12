@@ -94,8 +94,12 @@
           <input v-model="custForm.gst_number" placeholder="22AAAAA0000A1Z5" />
         </div>
         <div class="form-group full-width">
-          <label>Billing Address</label>
+          <label>House Address 1</label>
           <textarea v-model="custForm.address" placeholder="Full Street Address, City, State"></textarea>
+        </div>
+        <div class="form-group full-width">
+          <label>House Address 2 (Optional)</label>
+          <textarea v-model="custForm.address2" placeholder="Second Street Address, City, State"></textarea>
         </div>
       </div>
       <button class="btn-primary" @click="registerCustomer">Save Profile</button>
@@ -107,24 +111,24 @@
       <table class="styled-table">
         <thead>
           <tr>
-            <th>Bill #</th>
+            <th>Bill Number</th>
             <th>Stage</th>
             <th>Item</th>
-            <th>Old Qty</th>
-            <th>New Qty</th>
-            <th>Delta</th>
+            <th>Old Quantity</th>
+            <th>New Quantity</th>
+            <th>Stock Delta</th>
             <th>Timestamp</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="a in audit" :key="a.id">
-            <td>{{ a.bill_number }}</td>
-            <td><span class="badge">{{ a.edit_stage }}</span></td>
-            <td>{{ a.item_name }}</td>
-            <td>{{ a.old_quantity }}</td>
-            <td>{{ a.new_quantity }}</td>
-            <td>{{ a.delta_stock }}</td>
-            <td>{{ new Date(a.edited_at).toLocaleString() }}</td>
+              <tr v-for="a in audit" :key="a.id">
+                <td>{{ a.bill_number }}</td>
+                <td><span class="badge">{{ a.edit_stage }}</span></td>
+                <td>{{ a.item_name }}</td>
+                <td>{{ a.old_quantity }}</td>
+                <td>{{ a.new_quantity }}</td>
+                <td>{{ a.delta_stock }}</td>
+                <td>{{ new Date(a.edited_at).toLocaleString() }}</td>
           </tr>
         </tbody>
       </table>
@@ -162,7 +166,7 @@ export default {
       stock: [],
       audit: [],
       newItem: { item: '', quantity: 0, price: 0, gst_percentage: 18.0 },
-      custForm: { id: '', name: '', email: '', gst_number: '', address: '' },
+      custForm: { id: '', name: '', email: '', gst_number: '', address: '', address2: '' },
       showPasswordModal: false,
       adminPassword: '',
       actionType: null, // 'add' or 'update'
@@ -267,7 +271,7 @@ export default {
         if (!res.ok) throw new Error(data.detail || "Customer registration failed.");
 
         alert(`Customer ${this.custForm.id} registered successfully!`);
-        this.custForm = { id: '', name: '', email: '', gst_number: '', address: '' };
+        this.custForm = { id: '', name: '', email: '', gst_number: '', address: '', address2: '' };
       } catch (err) {
         alert(err.message);
       }

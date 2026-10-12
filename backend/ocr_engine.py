@@ -5,6 +5,7 @@ import cv2
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import date
+from collections import defaultdict
 from dotenv import find_dotenv, load_dotenv
 from paddleocr import PaddleOCR
 
@@ -55,6 +56,14 @@ def update_customer_metrics(cursor, customer_id, purchase_date):
             END;
     """, (customer_id, purchase_date, purchase_date))
 
+def consolidate_items(items):
+    """Aggregates duplicate extracted items into consolidated quantities."""
+    aggregated = defaultdict(int)
+    for item in items:
+        name = item['item_name'].strip().lower()
+        aggregated[name] += int(item['quantity'])
+    return [{"item_name": k, "quantity": v} for k, v in aggregated.items()]
+
 def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
     """
     Validates inventory stock, calculates itemized totals and GST, 
@@ -65,13 +74,15 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
     current_date = str(date.today())
 
     try:
+        # Step 0: Consolidate duplicates
+        items = consolidate_items(items)
         calculated_items = []
         subtotal, total_gst = 0.0, 0.0
 
         # Pre-validate items against stock
         for item in items:
-            c_item = item['item_name'].strip().lower()
-            qty = int(item['quantity'])
+            c_item = item['item_name']
+            qty = item['quantity']
 
             cursor.execute("SELECT price, gst_percentage, quantity FROM godown_stock WHERE LOWER(item) = LOWER(%s);", (c_item,))
             row = cursor.fetchone()
@@ -97,11 +108,13 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
                 "quantity": qty, 
                 "unit_price": price,
                 "gst_percentage": gst_pct, 
-                "gst_amount": line_gst, 
-                "line_total": line_tot
+                "gst_amount": round(line_gst, 2), 
+                "line_total": round(line_tot, 2)
             })
 
-        grand_total = subtotal + total_gst
+        subtotal = round(subtotal, 2)
+        total_gst = round(total_gst, 2)
+        grand_total = round(subtotal + total_gst, 2)
 
         if existing_bill_num:
             bill_number = existing_bill_num
@@ -163,44 +176,53 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
 
 class InvoiceOCREngine:
     def __init__(self):
-        """Initializes PaddleOCR with optimal detection and recognition thresholds."""
+        """Initializes PaddleOCR engine instance."""
         self.ocr = PaddleOCR(
             lang="en",
-            use_textline_orientation=True,
-            text_det_thresh=0.20,
-            text_det_box_thresh=0.4,
-            enable_mkldnn=False
+            use_angle_cls=True,
+            show_log=False
         )
-        self.item_pattern = re.compile(r"([A-Za-z0-9\s]+)\s*[-→:=]\s*(\d+)")
+        self.extraction_percentage = 0.0
+        self.confidence = 0.0
+        # Matches: "Item Name - 2", "Item Name: 5", "Item Name 10"
+        self.item_pattern = re.compile(r"([A-Za-z0-9\s]+?)\s*[-→:=]?\s*(\d+)$")
 
     def extract_items_from_image(self, image_path: str):
-        """Scans image using PaddleOCR, groups horizontal lines, and extracts item-quantity pairs."""
-        image = cv2.imread(image_path)
-        if image is None:
-            raise ValueError(f"Could not read image file at {image_path}")
+        """Scans image using standard PaddleOCR API and extracts item-quantity pairs."""
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Image not found at {image_path}")
 
-        results = self.ocr.predict(image)
+        # Correct PaddleOCR inference call
+        results = self.ocr.ocr(image_path, cls=True)
         extracted_boxes = []
 
-        for res in results:
-            boxes = res.get("rec_boxes", [])
-            texts = res.get("rec_texts", [])
-            scores = res.get("rec_scores", [])
+        if not results or not results[0]:
+            self.extraction_percentage = 0.0
+            self.confidence = 0.0
+            return []
 
-            for box, text, score in zip(boxes, texts, scores):
-                x1, y1, x2, y2 = map(int, box)
-                extracted_boxes.append({
-                    "text": text,
-                    "score": score,
-                    "y_center": (y1 + y2) / 2,
-                    "height": abs(y2 - y1),
-                    "x1": x1
-                })
+        for line in results[0]:
+            box, (text, score) = line
+            # box points: [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
+            ys = [p[1] for p in box]
+            xs = [p[0] for p in box]
+            
+            y_min, y_max = min(ys), max(ys)
+            x_min, x_max = min(xs), max(xs)
+
+            extracted_boxes.append({
+                "text": text.strip(),
+                "score": float(score),
+                "y_center": (y_min + y_max) / 2.0,
+                "height": abs(y_max - y_min),
+                "x1": x_min,
+                "x2": x_max,
+            })
 
         # Sort top-to-bottom
         extracted_boxes.sort(key=lambda x: x["y_center"])
 
-        # Group horizontal lines dynamically based on bounding box height
+        # Dynamic Line Grouping
         grouped_lines = []
         current_line = []
 
@@ -222,7 +244,12 @@ class InvoiceOCREngine:
             current_line.sort(key=lambda i: i["x1"])
             grouped_lines.append(current_line)
 
-        # Pattern Match Line Content
+        self.confidence = round(
+            sum(item["score"] for item in extracted_boxes) / len(extracted_boxes),
+            4,
+        ) if extracted_boxes else 0.0
+
+        # Regex Extraction
         extracted_pairs = []
         for line in grouped_lines:
             full_line = " ".join([i["text"] for i in line])
@@ -232,9 +259,22 @@ class InvoiceOCREngine:
                 item_name = match.group(1).strip()
                 quantity = int(match.group(2).strip())
                 
-                if item_name.lower() != "id":
-                    extracted_pairs.append({"item_name": item_name, "quantity": quantity})
+                if item_name.lower() not in ["id", "total", "subtotal", "gst"]:
+                    extracted_pairs.append({
+                        "item_name": item_name,
+                        "quantity": quantity,
+                        "bounding_box": [
+                            min(i["x1"] for i in line),
+                            min(i["y_center"] - i["height"] / 2 for i in line),
+                            max(i["x2"] for i in line),
+                            max(i["y_center"] + i["height"] / 2 for i in line),
+                        ],
+                    })
 
+        self.extraction_percentage = round(
+            (len(extracted_pairs) / len(grouped_lines)) * 100,
+            2,
+        ) if grouped_lines else 0.0
         return extracted_pairs
 
 # ==========================================
@@ -245,8 +285,6 @@ if __name__ == "__main__":
     import json
 
     ocr_engine = InvoiceOCREngine()
-    
-    # Path to test invoice image
     test_image_path = "sample_invoice.png"
     test_customer_id = "CUST-1001"
 

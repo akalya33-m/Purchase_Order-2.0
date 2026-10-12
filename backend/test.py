@@ -1,86 +1,28 @@
 import os
-from pathlib import Path
-import psycopg2
-from psycopg2.extras import RealDictCursor
-from dotenv import load_dotenv, find_dotenv
+from paddleocr import PaddleOCR
 
-# 1. Direct path to .env file
-ENV_PATH = Path(r"D:\PADDLE_OCR_2.0\backend\.env")
+def extract_text_from_image(image_path: str):
+    """Simple function to extract all text lines from an image."""
+    if not os.path.exists(image_path):
+        print(f"Error: Image file not found at {image_path}")
+        return
 
-print("=" * 60)
-print("POSTGRESQL DIRECT CONNECTION TEST")
-print("=" * 60)
+    # 1. Initialize PaddleOCR (English language, angle classification enabled)
+    ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
 
-# 2. Check if .env exists and load it
-if ENV_PATH.exists():
-    print(f"[✓] .env file found at: {ENV_PATH}")
-    load_dotenv(dotenv_path=ENV_PATH)
-else:
-    print(f"[!] Target path not found, searching with find_dotenv()...")
-    found = find_dotenv()
-    if found:
-        print(f"[✓] Found .env at: {found}")
-        load_dotenv(found)
+    # 2. Perform OCR inference
+    result = ocr.ocr(image_path, cls=True)
+
+    # 3. Print extracted text and confidence scores
+    if result and result[0]:
+        print("--- Extracted Text ---")
+        for line in result[0]:
+            text, confidence = line[1]
+            print(f"Text: {text} | Confidence: {confidence:.2f}")
     else:
-        print("[X] ERROR: Could not locate .env file anywhere!")
+        print("No text detected in the image.")
 
-# 3. Inspect Loaded Environment Variables
-db_name = os.getenv("DB_NAME", "paddle_OCR")
-db_user = os.getenv("DB_USER", "postgres")
-db_pass = os.getenv("DB_PASSS")
-db_port = os.getenv("DB_PORT", "5432")
-
-print("\n--- Loaded Environment Variables ---")
-print(f"DB_NAME : {db_name}")
-print(f"DB_USER : {db_user}")
-print(f"DB_PASSS: {'*****' if db_pass else 'NONE / EMPTY (CRITICAL ISSUE!)'}")
-print(f"DB_PORT : {db_port}")
-print("------------------------------------\n")
-
-if not db_pass:
-    print("[X] CRITICAL ERROR: 'DB_PASSS' key was not found or is empty inside .env!")
-    print("    Check 'D:\\PADDLE_OCR_2.0\\backend\\.env' to ensure the key is DB_PASSS.")
-    exit(1)
-
-# 4. Attempt Connection via IPv4 (127.0.0.1)
-print("Testing Connection 1: IPv4 (127.0.0.1)...")
-try:
-    conn_ipv4 = psycopg2.connect(
-        dbname=db_name,
-        user=db_user,
-        password=db_pass,
-        host="127.0.0.1",
-        port=db_port,
-        cursor_factory=RealDictCursor
-    )
-    cursor = conn_ipv4.cursor()
-    cursor.execute("SELECT version();")
-    ver = cursor.fetchone()
-    print("[SUCCESS] Connected successfully via 127.0.0.1!")
-    print(f"PostgreSQL Version: {list(ver.values())[0]}\n")
-    cursor.close()
-    conn_ipv4.close()
-except Exception as e:
-    print(f"[FAILED] 127.0.0.1 Connection Error: {e}\n")
-
-# 5. Attempt Connection via Localhost (IPv6 / Socket)
-print("Testing Connection 2: localhost (IPv6/Socket)...")
-try:
-    conn_localhost = psycopg2.connect(
-        dbname=db_name,
-        user=db_user,
-        password=db_pass,
-        host="localhost",
-        port=db_port,
-        cursor_factory=RealDictCursor
-    )
-    cursor = conn_localhost.cursor()
-    cursor.execute("SELECT version();")
-    ver = cursor.fetchone()
-    print("[SUCCESS] Connected successfully via localhost!")
-    cursor.close()
-    conn_localhost.close()
-except Exception as e:
-    print(f"[FAILED] Localhost Connection Error: {e}\n")
-
-print("=" * 60)
+if __name__ == "__main__":
+    # Replace with your image path
+    sample_image = r"C:\Users\AKALYA\OneDrive\Pictures\yuutube\WhatsApp Image 2026-09-08 at 4.27.35 PM.jpeg"
+    extract_text_from_image(sample_image)

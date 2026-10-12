@@ -1,28 +1,26 @@
 import os
+import tempfile
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from dotenv import find_dotenv, load_dotenv
+from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
-from pathlib import Path
+from backend import ocr_engine
+from backend.matching_service import HybridMatcher
 from backend import smtp_service
 
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-
-if ENV_PATH.exists():
-    load_dotenv(dotenv_path=ENV_PATH)
-else:
-    load_dotenv(find_dotenv())
-
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 app = FastAPI(title="Stationery Inventory & Billing System API")
+matcher = HybridMatcher()
 
-DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
+DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_NAME = os.getenv("DB_NAME", "paddle_OCR")
 DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASS = os.getenv("DB_PASS") or os.getenv("DB_PASSS") or os.getenv("DB_PASSWORD") or ""
+DB_PASS = os.getenv("DB_PASSWORD") or os.getenv("DB_PASS", "postgres")
 DB_PORT = os.getenv("DB_PORT", "5432")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+
 def get_db():
     conn = psycopg2.connect(
         host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS, port=DB_PORT,
@@ -33,12 +31,27 @@ def get_db():
     finally:
         conn.close()
 
+@app.on_event("startup")
+def ensure_customer_address_schema():
+    conn = psycopg2.connect(
+        host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS, port=DB_PORT,
+        cursor_factory=RealDictCursor
+    )
+    try:
+        cursor = conn.cursor()
+        cursor.execute("ALTER TABLE customer_details ADD COLUMN IF NOT EXISTS address2 TEXT NOT NULL DEFAULT ''")
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+
 # Pydantic Schemas
 class CustomerRegistrationRequest(BaseModel):
     is_new: bool
     name: Optional[str] = ""
     email: Optional[str] = ""
     address: Optional[str] = ""
+    address2: Optional[str] = ""
     gst_number: Optional[str] = ""
     customer_id: Optional[str] = None
 
@@ -47,6 +60,7 @@ class AdminCustomerRegister(BaseModel):
     name: str
     email: str
     address: Optional[str] = ""
+    address2: Optional[str] = ""
     gst_number: Optional[str] = ""
 
 class CartItem(BaseModel):
@@ -64,10 +78,9 @@ class PreBillingEditRequest(BaseModel):
 
 class FinalizeOrderRequest(BaseModel):
     customer_id: str
+    delivery_address: Optional[str] = None
     items: List[CartItem]
     edit_logs: List[PreBillingEditRequest] = []
-
-
 class UpdateStockRequest(BaseModel):
     password: str
     item_id: int
@@ -81,6 +94,10 @@ class AddStockRequest(BaseModel):
     quantity: int
     price: float
     gst_percentage: float
+# API Endpoints
+
+def normalize_customer_value(value):
+    return " ".join(str(value or "").split()).casefold()
 
 @app.put("/admin/stock/update")
 def update_stock_item(req: UpdateStockRequest, db=Depends(get_db)):
@@ -118,37 +135,88 @@ def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
-# API Endpoints
+
+    
 @app.post("/customer/verify-or-register")
 def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get_db)):
     cursor = db.cursor()
-    req.customer_id = (req.customer_id or "").strip().upper()
-
+    
     if not req.is_new:
-        if not req.customer_id:
-            raise HTTPException(status_code=400, detail="Customer ID is required for existing users.")
-
-        cursor.execute("SELECT * FROM customer_details WHERE UPPER(id) = UPPER(%s)", (req.customer_id,))
+        if not req.customer_id or not req.name or not req.name.strip():
+            raise HTTPException(status_code=400, detail="Customer ID and name are required for existing users.")
+        
+        cursor.execute("SELECT * FROM customer_details WHERE UPPER(TRIM(id)) = UPPER(%s)", (req.customer_id.strip(),))
         cust = cursor.fetchone()
         if not cust:
             raise HTTPException(status_code=404, detail="Customer ID not found. Please select 'New Customer'.")
 
-        cursor.execute("SELECT customer_type, total_order_count FROM customer_purchase_counts WHERE UPPER(customer_id) = UPPER(%s)", (req.customer_id,))
+        if normalize_customer_value(cust["name"]) != normalize_customer_value(req.name):
+            raise HTTPException(status_code=403, detail="Customer ID and name do not match.")
+            
+        cursor.execute("SELECT customer_type, total_order_count FROM customer_purchase_counts WHERE customer_id = %s", (cust["id"],))
         stats = cursor.fetchone()
         return {"status": "SUCCESS", "is_new": False, "customer": cust, "stats": stats}
 
-    if not req.name or not req.email:
+    customer_name = " ".join((req.name or "").split())
+    customer_email = (req.email or "").strip()
+    customer_addresses = [(req.address or "").strip(), (req.address2 or "").strip()]
+    if not customer_name or not customer_email:
         raise HTTPException(status_code=400, detail="Name and email are required for new registration.")
-
-    cursor.execute("SELECT COUNT(*) as count FROM customer_details")
-    next_num = cursor.fetchone()['count'] + 1001
-    auto_id = f"CUST-{next_num}"
     
     try:
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext('customer_profile_registration')::bigint)")
         cursor.execute(
-            """INSERT INTO customer_details (id, name, email, address, gst_number) 
-               VALUES (%s, %s, %s, %s, %s)""",
-            (auto_id, req.name, req.email, req.address, req.gst_number)
+            """SELECT * FROM customer_details
+                             WHERE LOWER(REGEXP_REPLACE(TRIM(name), '[[:space:]]+', ' ', 'g')) = LOWER(%s)
+                                 AND LOWER(TRIM(email)) = LOWER(%s)
+               ORDER BY id LIMIT 1 FOR UPDATE""",
+            (customer_name, customer_email),
+        )
+        existing_customer = cursor.fetchone()
+
+        if existing_customer:
+            addresses = [
+                (existing_customer.get("address") or "").strip(),
+                (existing_customer.get("address2") or "").strip(),
+            ]
+            added_address = False
+            for customer_address in customer_addresses:
+                if not customer_address or any(
+                    normalize_customer_value(customer_address) == normalize_customer_value(address)
+                    for address in addresses if address
+                ):
+                    continue
+                if not addresses[0]:
+                    addresses[0] = customer_address
+                elif not addresses[1]:
+                    addresses[1] = customer_address
+                else:
+                    raise HTTPException(status_code=409, detail="This customer already has two saved addresses.")
+                added_address = True
+            if added_address:
+                cursor.execute(
+                    "UPDATE customer_details SET address = %s, address2 = %s WHERE id = %s",
+                    (addresses[0], addresses[1], existing_customer["id"]),
+                )
+            db.commit()
+            cursor.execute("SELECT * FROM customer_details WHERE id = %s", (existing_customer["id"],))
+            existing_customer = cursor.fetchone()
+            message = (
+                f"Address saved to existing customer ID {existing_customer['id']}."
+                if added_address
+                else f"Existing customer profile found. Customer ID: {existing_customer['id']}."
+            )
+            return {"status": "SUCCESS", "is_new": False, "message": message, "customer": existing_customer}
+
+        cursor.execute(
+            """SELECT COALESCE(MAX((regexp_match(id, '^CUST-([0-9]+)$'))[1]::INTEGER), 1000) + 1 AS next_num
+               FROM customer_details WHERE id ~ '^CUST-[0-9]+$'"""
+        )
+        auto_id = f"CUST-{cursor.fetchone()['next_num']}"
+        cursor.execute(
+            """INSERT INTO customer_details (id, name, email, address, address2, gst_number)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+                (auto_id, customer_name, customer_email, customer_addresses[0], customer_addresses[1], req.gst_number),
         )
         cursor.execute(
             "INSERT INTO customer_purchase_counts (customer_id, total_order_count, customer_type) VALUES (%s, 0, 'NEW')",
@@ -165,6 +233,9 @@ def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get
             "message": f"Welcome! Your Auto-Generated ID is {auto_id}.",
             "customer": new_cust
         }
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
@@ -173,18 +244,31 @@ def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get
 def register_customer(cust: AdminCustomerRegister, db=Depends(get_db)):
     cursor = db.cursor()
     try:
-        cursor.execute(
-            """INSERT INTO customer_details (id, name, email, address, gst_number) 
-               VALUES (%s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE 
-               SET name=EXCLUDED.name, email=EXCLUDED.email, address=EXCLUDED.address, gst_number=EXCLUDED.gst_number""",
-            (cust.id, cust.name, cust.email, cust.address, cust.gst_number)
-        )
+        cursor.execute("SELECT * FROM customer_details WHERE UPPER(TRIM(id)) = UPPER(%s) FOR UPDATE", (cust.id.strip(),))
+        existing_customer = cursor.fetchone()
+        if existing_customer:
+            if (normalize_customer_value(existing_customer["name"]) != normalize_customer_value(cust.name)
+                    or normalize_customer_value(existing_customer["email"]) != normalize_customer_value(cust.email)):
+                raise HTTPException(status_code=409, detail="An existing customer ID cannot be changed to a different name or email. Use a new customer ID.")
+            cursor.execute(
+                "UPDATE customer_details SET address = %s, address2 = %s, gst_number = %s WHERE id = %s",
+                (cust.address, cust.address2, cust.gst_number, existing_customer["id"]),
+            )
+        else:
+            cursor.execute(
+                """INSERT INTO customer_details (id, name, email, address, address2, gst_number)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (cust.id.strip(), cust.name.strip(), cust.email.strip(), cust.address, cust.address2, cust.gst_number),
+            )
         cursor.execute(
             "INSERT INTO customer_purchase_counts (customer_id, total_order_count, customer_type) VALUES (%s, 0, 'NEW') ON CONFLICT DO NOTHING",
-            (cust.id,)
+            (cust.id.strip(),)
         )
         db.commit()
-        return {"status": "SUCCESS", "message": f"Customer {cust.id} registered successfully!"}
+        return {"status": "SUCCESS", "message": f"Customer {cust.id.strip()} registered successfully!"}
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
@@ -197,50 +281,85 @@ def get_godown_stock(db=Depends(get_db)):
 
 @app.post("/ocr/scan")
 async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
-    cursor = db.cursor()
-    cursor.execute("SELECT * FROM godown_stock")
-    available_stock = {row['item'].lower(): row for row in cursor.fetchall()}
-    
-    extracted_raw = [
-        {"raw_name": "Classmate Notebook", "qty": 5},
-        {"raw_name": "Gel Pen Blue", "qty": 20},
-        {"raw_name": "Pencil HB TypoErr", "qty": 50}
-    ]
-    
-    processed_items = []
-    for item in extracted_raw:
-        matched = available_stock.get(item["raw_name"].lower())
-        if matched and matched["quantity"] >= item["qty"]:
-            processed_items.append({
-                "status": "MATCHED",
-                "extracted_name": item["raw_name"],
-                "godown_item": matched["item"],
-                "requested_qty": item["qty"],
-                "available_qty": matched["quantity"],
-                "unit_price": float(matched["price"]),
-                "gst_percentage": float(matched["gst_percentage"])
-            })
-        else:
-            processed_items.append({
-                "status": "UNRESOLVED",
-                "extracted_name": item["raw_name"],
-                "requested_qty": item["qty"],
-                "available_qty": matched["quantity"] if matched else 0,
-                "reason": "Out of stock or item name typo" if matched else "Item not found in godown catalog"
-            })
-            
-    cursor.execute("SELECT item, quantity, price, gst_percentage FROM godown_stock WHERE quantity > 0")
-    recommendations = cursor.fetchall()
-    
-    return {
-        "extracted_items": processed_items,
-        "available_godown_catalog": recommendations
-    }
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=415, detail="Only image uploads are supported.")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as temp_file:
+            temp_file.write(contents)
+            temp_path = temp_file.name
+
+        ocr_processor = ocr_engine.InvoiceOCREngine()
+        extracted_raw = ocr_processor.extract_items_from_image(temp_path)
+        surrounding_items = [str(item["item_name"]) for item in extracted_raw]
+        processed_items = []
+
+        for item in extracted_raw:
+            result = matcher.match_item(
+                db,
+                str(item["item_name"]),
+                int(item["quantity"]),
+                surrounding_items,
+                item.get("bounding_box"),
+            )
+            result_data = result.model_dump(mode="json", exclude_none=True)
+            if result.status == "MATCHED" and result.available_qty < result.requested_qty:
+                result_data["status"] = "UNRESOLVED"
+                result_data["reason"] = f"Insufficient stock (Available: {result.available_qty})"
+            processed_items.append(result_data)
+
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT id, item, quantity, price, gst_percentage "
+            "FROM godown_stock WHERE quantity > 0 ORDER BY item ASC"
+        )
+        return {
+            "extracted_items": processed_items,
+            "extraction_percentage": ocr_processor.extraction_percentage,
+            "ocr_confidence": ocr_processor.confidence,
+            "available_godown_catalog": cursor.fetchall(),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"OCR scan failed: {exc}")
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 @app.post("/order/finalize")
 def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
     cursor = db.cursor()
     try:
+        cursor.execute(
+            "SELECT email, name, gst_number, address, address2 FROM customer_details WHERE id = %s",
+            (req.customer_id,),
+        )
+        cust_info = cursor.fetchone()
+        if not cust_info:
+            raise HTTPException(status_code=404, detail="Customer ID not found.")
+        saved_addresses = [
+            address.strip() for address in (cust_info.get("address"), cust_info.get("address2"))
+            if address and address.strip()
+        ]
+        delivery_address = req.delivery_address.strip() if req.delivery_address is not None else (saved_addresses[0] if saved_addresses else "")
+        if req.delivery_address is not None:
+            address_is_saved = any(
+                normalize_customer_value(delivery_address) == normalize_customer_value(address)
+                for address in saved_addresses
+            )
+            if (saved_addresses and not address_is_saved) or (not saved_addresses and delivery_address):
+                raise HTTPException(status_code=400, detail="Choose one of this customer's saved addresses.")
+
         subtotal = sum(i.quantity * i.unit_price for i in req.items)
         total_gst = sum((i.quantity * i.unit_price * i.gst_percentage) / 100 for i in req.items)
         grand_total = subtotal + total_gst
@@ -282,21 +401,38 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
             (req.customer_id,)
         )
 
-        cursor.execute("SELECT email, name FROM customer_details WHERE id = %s", (req.customer_id,))
-        cust_info = cursor.fetchone()
-
         db.commit()
 
+        email_sent = False
         if cust_info and cust_info['email']:
-            smtp_service.send_invoice_email(
+            invoice_items = [
+                {
+                    "item_name": item.item_name,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "line_total": item.quantity * item.unit_price * (1 + item.gst_percentage / 100),
+                }
+                for item in req.items
+            ]
+            email_sent = smtp_service.send_invoice_email(
                 recipient_email=cust_info['email'],
                 customer_name=cust_info['name'],
                 bill_number=bill_num,
-                grand_total=grand_total
+                items=invoice_items,
+                subtotal=subtotal,
+                total_gst=total_gst,
+                grand_total=grand_total,
+                customer_id=req.customer_id,
+                gst_number=cust_info['gst_number'],
+                address=delivery_address,
             )
 
-        return {"status": "SUCCESS", "bill_number": bill_num, "grand_total": grand_total}
+        return {"status": "SUCCESS", "bill_number": bill_num, "grand_total": grand_total,
+                "email_sent": email_sent}
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
