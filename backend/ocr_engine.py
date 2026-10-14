@@ -9,6 +9,11 @@ from collections import defaultdict
 from dotenv import find_dotenv, load_dotenv
 from paddleocr import PaddleOCR
 
+try:
+    from .preprocessing import prepare_ocr_variants
+except ImportError:
+    from preprocessing import prepare_ocr_variants
+
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 if ENV_PATH.exists():
     load_dotenv(dotenv_path=ENV_PATH)
@@ -184,22 +189,15 @@ class InvoiceOCREngine:
         )
         self.extraction_percentage = 0.0
         self.confidence = 0.0
+        self.recognized_lines = []
         # Matches: "Item Name - 2", "Item Name: 5", "Item Name 10"
         self.item_pattern = re.compile(r"([A-Za-z0-9\s]+?)\s*[-→:=]?\s*(\d+)$")
 
-    def extract_items_from_image(self, image_path: str):
-        """Scans image using standard PaddleOCR API and extracts item-quantity pairs."""
-        if not os.path.exists(image_path):
-            raise FileNotFoundError(f"Image not found at {image_path}")
-
-        # Correct PaddleOCR inference call
-        results = self.ocr.ocr(image_path, cls=True)
+    def _extract_from_results(self, results):
         extracted_boxes = []
 
         if not results or not results[0]:
-            self.extraction_percentage = 0.0
-            self.confidence = 0.0
-            return []
+            return [], 0.0, 0.0, []
 
         for line in results[0]:
             box, (text, score) = line
@@ -251,31 +249,94 @@ class InvoiceOCREngine:
 
         # Regex Extraction
         extracted_pairs = []
+        recognized_lines = []
         for line in grouped_lines:
-            full_line = " ".join([i["text"] for i in line])
-            match = self.item_pattern.search(full_line)
-            
-            if match:
-                item_name = match.group(1).strip()
-                quantity = int(match.group(2).strip())
-                
-                if item_name.lower() not in ["id", "total", "subtotal", "gst"]:
-                    extracted_pairs.append({
-                        "item_name": item_name,
-                        "quantity": quantity,
-                        "bounding_box": [
-                            min(i["x1"] for i in line),
-                            min(i["y_center"] - i["height"] / 2 for i in line),
-                            max(i["x2"] for i in line),
-                            max(i["y_center"] + i["height"] / 2 for i in line),
-                        ],
-                    })
+            item_texts = [item["text"] for item in line]
+            full_line = " ".join(item_texts)
+            item_name = ""
+            quantity = None
 
-        self.extraction_percentage = round(
+            # Quantity is often in its own box; parse it independently when possible.
+            quantity_index = next(
+                (
+                    index
+                    for index in range(len(item_texts) - 1, -1, -1)
+                    if re.fullmatch(r"\d+", item_texts[index])
+                ),
+                None,
+            )
+            if quantity_index is not None:
+                item_name = " ".join(item_texts[:quantity_index]).strip()
+                quantity = int(item_texts[quantity_index])
+            else:
+                match = self.item_pattern.search(full_line)
+                if match:
+                    item_name = match.group(1).strip()
+                    quantity = int(match.group(2).strip())
+
+            is_item_candidate = (
+                item_name
+                and quantity is not None
+                and item_name.lower() not in ["id", "total", "subtotal", "gst"]
+            )
+            recognized_lines.append({
+                "text": full_line,
+                "confidence": round(
+                    sum(item["score"] for item in line) / len(line),
+                    4,
+                ),
+                "is_item_candidate": bool(is_item_candidate),
+            })
+
+            if (
+                is_item_candidate
+            ):
+                extracted_pairs.append({
+                    "item_name": item_name,
+                    "quantity": quantity,
+                    "bounding_box": [
+                        min(i["x1"] for i in line),
+                        min(i["y_center"] - i["height"] / 2 for i in line),
+                        max(i["x2"] for i in line),
+                        max(i["y_center"] + i["height"] / 2 for i in line),
+                    ],
+                })
+
+        extraction_percentage = round(
             (len(extracted_pairs) / len(grouped_lines)) * 100,
             2,
         ) if grouped_lines else 0.0
-        return extracted_pairs
+        return extracted_pairs, self.confidence, extraction_percentage, recognized_lines
+
+    def extract_items_from_image(self, image_path: str):
+        """Scan an image and retry with preprocessing when OCR results are weak."""
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Image not found at {image_path}")
+
+        image_variants = [("original", image_path)]
+        image_variants.extend(prepare_ocr_variants(image_path))
+
+        best_result = ([], 0.0, 0.0, [])
+        best_quality = (-1, -1.0)
+        for variant_name, image in image_variants:
+            results = self.ocr.ocr(image, cls=True)
+            extracted_pairs, confidence, extraction_percentage, recognized_lines = (
+                self._extract_from_results(results)
+            )
+            quality = (len(extracted_pairs), confidence)
+            if quality > best_quality:
+                best_result = (
+                    extracted_pairs,
+                    confidence,
+                    extraction_percentage,
+                    recognized_lines,
+                )
+                best_quality = quality
+
+        self.confidence = best_result[1]
+        self.extraction_percentage = best_result[2]
+        self.recognized_lines = best_result[3]
+        return best_result[0]
 
 # ==========================================
 # 3. Execution Main Pipeline

@@ -19,8 +19,8 @@
     </header>
 
     <main class="viewport">
-      <CustomerKiosk v-if="currentTab === 'customer'" />
-      <AdminDashboard v-if="currentTab === 'admin'" />
+      <CustomerKiosk v-show="currentTab === 'customer'" />
+      <AdminDashboard v-show="currentTab === 'admin'" />
     </main>
   </div>
 </template>

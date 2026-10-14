@@ -94,6 +94,10 @@ class AddStockRequest(BaseModel):
     quantity: int
     price: float
     gst_percentage: float
+
+class DeleteStockRequest(BaseModel):
+    password: str
+    item_id: int
 # API Endpoints
 
 def normalize_customer_value(value):
@@ -135,6 +139,34 @@ def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/admin/stock/delete")
+def delete_stock_item(req: DeleteStockRequest, db=Depends(get_db)):
+    if req.password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid Admin Password.")
+
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            "DELETE FROM godown_stock WHERE id = %s RETURNING item",
+            (req.item_id,)
+        )
+        deleted_item = cursor.fetchone()
+        if deleted_item:
+            db.commit()
+        else:
+            db.rollback()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    if not deleted_item:
+        raise HTTPException(status_code=404, detail="Stock item not found.")
+
+    return {
+        "status": "SUCCESS",
+        "message": f"Deleted '{deleted_item['item']}' and its godown stock."
+    }
 
     
 @app.post("/customer/verify-or-register")
@@ -320,6 +352,7 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
         )
         return {
             "extracted_items": processed_items,
+            "recognized_lines": ocr_processor.recognized_lines,
             "extraction_percentage": ocr_processor.extraction_percentage,
             "ocr_confidence": ocr_processor.confidence,
             "available_godown_catalog": cursor.fetchall(),

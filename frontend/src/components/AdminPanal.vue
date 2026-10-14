@@ -19,7 +19,7 @@
     </div>
 
     <!-- TAB 1: STOCK INVENTORY & GST EDITING -->
-    <div v-if="activeTab === 'stock'" class="admin-section">
+    <div v-show="activeTab === 'stock'" class="admin-section">
       <h4>Godown Stock Catalog</h4>
       <p class="section-desc">Modify quantities, unit prices, or GST percentages directly. Click "Save Changes" to authorize with password.</p>
       
@@ -43,6 +43,7 @@
             <td><input type="number" step="0.01" v-model.number="s.gst_percentage" class="inline-input" min="0" />%</td>
             <td>
               <button class="btn-success" @click="openPasswordModal('update', s)">Save Changes</button>
+              <button class="btn-danger" @click="requestDelete(s)">Delete Item</button>
             </td>
           </tr>
         </tbody>
@@ -50,7 +51,7 @@
     </div>
 
     <!-- TAB 2: ADD NEW ITEM TO CATALOG (UNLIMITED) -->
-    <div v-if="activeTab === 'add'" class="admin-section">
+    <div v-show="activeTab === 'add'" class="admin-section">
       <h4>Add Unlimited New Items to Catalog</h4>
       <div class="grid-form">
         <div class="form-group">
@@ -74,7 +75,7 @@
     </div>
 
     <!-- TAB 3: REGISTER / COMPLETE CUSTOMER PROFILE -->
-    <div v-if="activeTab === 'customer'" class="admin-section">
+    <div v-show="activeTab === 'customer'" class="admin-section">
       <h4>Register or Update Customer Profile</h4>
       <div class="grid-form">
         <div class="form-group">
@@ -106,7 +107,7 @@
     </div>
 
     <!-- TAB 4: AUDIT HISTORY LOGS -->
-    <div v-if="activeTab === 'audit'" class="admin-section">
+    <div v-show="activeTab === 'audit'" class="admin-section">
       <h4>Order & Stock Edit Audit History</h4>
       <table class="styled-table">
         <thead>
@@ -137,8 +138,12 @@
     <!-- ADMIN PASSWORD AUTHENTICATION MODAL -->
     <div v-if="showPasswordModal" class="modal-overlay">
       <div class="modal-card">
-        <h4>🔐 Admin Security Authorization</h4>
-        <p>Enter your administrative password to execute this operation:</p>
+        <h4>🔐 {{ actionType === 'delete' ? 'Delete Inventory Item' : 'Admin Security Authorization' }}</h4>
+        <p v-if="actionType === 'delete'">
+          Deleting <strong>{{ selectedItem.item }}</strong> removes it and its remaining quantity from the godown stock catalog.
+          Enter your administrative password to continue.
+        </p>
+        <p v-else>Enter your administrative password to execute this operation:</p>
         <input 
           type="password" 
           v-model="adminPassword" 
@@ -148,7 +153,9 @@
         />
         
         <div class="modal-actions">
-          <button class="btn-primary" @click="confirmAction">Confirm & Apply</button>
+          <button :class="actionType === 'delete' ? 'btn-danger' : 'btn-primary'" @click="confirmAction">
+            {{ actionType === 'delete' ? 'Confirm Delete' : 'Confirm & Apply' }}
+          </button>
           <button class="btn-danger" @click="closeModal">Cancel</button>
         </div>
         <p v-if="authError" class="error-text">{{ authError }}</p>
@@ -169,7 +176,7 @@ export default {
       custForm: { id: '', name: '', email: '', gst_number: '', address: '', address2: '' },
       showPasswordModal: false,
       adminPassword: '',
-      actionType: null, // 'add' or 'update'
+      actionType: null, // 'add', 'update', or 'delete'
       selectedItem: null,
       authError: null
     }
@@ -195,6 +202,11 @@ export default {
       this.adminPassword = '';
       this.authError = null;
       this.showPasswordModal = true;
+    },
+    requestDelete(item) {
+      if (window.confirm(`Delete "${item.item}" and remove its current quantity from godown stock?`)) {
+        this.openPasswordModal('delete', item);
+      }
     },
     closeModal() {
       this.showPasswordModal = false;
@@ -244,6 +256,21 @@ export default {
 
           const data = await res.json();
           if (!res.ok) throw new Error(data.detail || "Failed to update item.");
+
+          alert(data.message);
+        }
+        else if (this.actionType === 'delete') {
+          const res = await fetch('/api/admin/stock/delete', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              password: this.adminPassword,
+              item_id: this.selectedItem.id
+            })
+          });
+
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Failed to delete item.");
 
           alert(data.message);
         }
@@ -305,6 +332,7 @@ export default {
 .btn-primary { background: #2563eb; color: #fff; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; }
 .btn-success { background: #16a34a; color: #fff; padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
 .btn-danger { background: #dc2626; color: #fff; padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
+.styled-table .btn-danger { margin-left: 8px; }
 
 /* Authentication Modal */
 .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 999; }
@@ -314,4 +342,4 @@ export default {
 .modal-input { width: 100%; padding: 10px; margin: 16px 0; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; color: #fff; }
 .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
 .error-text { color: #ef4444; font-size: 0.85rem; margin-top: 12px; }
-</style>
+</style>s

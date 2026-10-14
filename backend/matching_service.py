@@ -42,6 +42,7 @@ class MatchResult(BaseModel):
     match_source: str = "unknown"
     reason: Optional[str] = None
     candidates: List[CandidateItem] = Field(default_factory=list, max_length=15)
+    matching_trace: List[Dict[str, Any]] = Field(default_factory=list)
     bounding_box: Optional[Any] = None
     crop: Optional[Any] = None
 
@@ -49,7 +50,7 @@ class MatchResult(BaseModel):
 @dataclass
 class GroqClient:
     api_key: str
-    model: str = "llama-3.1-8b-instant"
+    model: str = "qwen/qwen3.8-27b"
     timeout: float = 20.0
 
     def match(self, raw_name: str, requested_qty: int, surrounding_items: Iterable[str], candidates: List[CandidateItem]) -> LLMMatch:
@@ -100,6 +101,14 @@ class GroqClient:
                 payload = json.loads(response.read().decode("utf-8"))
             content = payload["choices"][0]["message"]["content"]
             return LLMMatch.model_validate_json(content)
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="replace").strip()
+            if len(error_body) > 1000:
+                error_body = error_body[:1000] + "..."
+            detail = f"Groq API returned HTTP {exc.code} for model '{self.model}'"
+            if error_body:
+                detail = f"{detail}: {error_body}"
+            raise RuntimeError(detail) from exc
         except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError, ValidationError) as exc:
             raise RuntimeError(f"Groq matching failed: {exc}") from exc
 
@@ -108,7 +117,7 @@ class HybridMatcher:
     def __init__(self, llm_client: Optional[GroqClient] = None, confidence_threshold: float = 0.65):
         self.llm_client = llm_client or GroqClient(
             api_key=os.getenv("GROQ_API_KEY", ""),
-            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+            model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
         )
         self.confidence_threshold = confidence_threshold
 
@@ -213,48 +222,137 @@ class HybridMatcher:
 
     def match_item(self, db, raw_name: str, requested_qty: int, surrounding_items: Iterable[str],
                    bounding_box: Any = None, crop: Any = None) -> MatchResult:
+        surrounding_items = list(surrounding_items)
         base = {"extracted_name": raw_name, "requested_qty": requested_qty,
                 "bounding_box": bounding_box, "crop": crop}
+        trace = [{
+            "stage": "OCR input",
+            "status": "complete",
+            "detail": "Received the extracted item name and requested quantity.",
+            "data": {"extracted_name": raw_name, "requested_quantity": requested_qty},
+        }]
         try:
             override = self.find_override(db, raw_name)
+            trace.append({
+                "stage": "Approved OCR override",
+                "status": "match" if override else "no match",
+                "detail": "Checked approved OCR text-to-stock mappings.",
+                "data": ({"item_id": override.id, "item": override.item} if override else None),
+            })
             candidates = [override] if override else self.retrieve_candidates(db, raw_name)
+            trace.append({
+                "stage": "Database candidate lookup",
+                "status": "complete",
+                "detail": f"Retrieved {len(candidates)} exact, substring, or PostgreSQL-similarity candidate(s).",
+                "data": [
+                    {"id": candidate.id, "item": candidate.item, "similarity": candidate.similarity}
+                    for candidate in candidates
+                ],
+            })
             if override:
-                return self._resolved(base, override, 1.0, "Resolved by approved OCR mapping override.", "override")
+                return self._resolved(base, override, 1.0, "Resolved by approved OCR mapping override.",
+                                      "override", trace=trace)
             catalog = self.retrieve_catalog(db)
+            trace.append({
+                "stage": "Available godown catalog",
+                "status": "complete",
+                "detail": f"Loaded {len(catalog)} catalog item(s) with stock greater than zero.",
+            })
             if not catalog:
-                return MatchResult(status="UNRESOLVED", reason="No catalog candidates found.", **base)
+                return MatchResult(status="UNRESOLVED", reason="No catalog candidates found.",
+                                   matching_trace=trace, **base)
             if candidates and candidates[0].similarity >= 1.0:
-                return self._resolved(base, candidates[0], 1.0, "Resolved by exact catalog name.", "database", candidates)
+                return self._resolved(base, candidates[0], 1.0, "Resolved by exact catalog name.",
+                                      "database", candidates, trace)
 
             fuzzy_ranked = sorted(catalog, key=lambda candidate: self._fuzzy_similarity(raw_name, candidate.item), reverse=True)
             for candidate in fuzzy_ranked:
                 candidate.similarity = self._fuzzy_similarity(raw_name, candidate.item)
+            candidates = fuzzy_ranked
+            llm_payload = [candidate.model_dump(mode="json") for candidate in fuzzy_ranked]
+            trace.append({
+                "stage": "Fuzzy text ranking",
+                "status": "complete",
+                "detail": "Normalized the OCR and catalog text to lowercase letters and digits, then ranked with difflib.SequenceMatcher. This score ranks candidates; it does not decide the match.",
+                "data": [
+                    {"id": candidate.id, "item": candidate.item, "similarity": candidate.similarity}
+                    for candidate in fuzzy_ranked
+                ],
+            })
+            trace.append({
+                "stage": "LLM request",
+                "status": "sending",
+                "detail": f"Sending the OCR item, quantity, surrounding OCR item names, and {len(llm_payload)} available-stock candidate(s) to Groq.",
+                "data": {
+                    "provider": "Groq",
+                    "model": self.llm_client.model,
+                    "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+                    "extracted_name": raw_name,
+                    "requested_quantity": requested_qty,
+                    "surrounding_items": list(surrounding_items),
+                    "inventory_catalog": llm_payload,
+                },
+            })
             llm = self.llm_client.match(raw_name, requested_qty, surrounding_items, fuzzy_ranked)
-            print(f"Groq matching completed: '{raw_name}' -> {llm.matched_candidate_id} (confidence={llm.confidence:.2f})")
+            trace[-1]["status"] = "success"
+            trace.append({
+                "stage": "LLM response",
+                "status": "received",
+                "detail": "Parsed the LLM JSON response.",
+                "data": {
+                    "matched_candidate_id": llm.matched_candidate_id,
+                    "confidence": llm.confidence,
+                    "reasoning": llm.reasoning,
+                    "suggested_candidate_ids": llm.suggested_candidate_ids,
+                },
+            })
             by_id = {candidate.id: candidate for candidate in catalog}
             selected = by_id.get(llm.matched_candidate_id)
             if selected and llm.confidence >= self.confidence_threshold:
-                return self._resolved(base, selected, llm.confidence, llm.reasoning, "groq", fuzzy_ranked[:5])
+                trace.append({
+                    "stage": "Match validation",
+                    "status": "accepted",
+                    "detail": f"The returned candidate exists in the available catalog and confidence meets the {self.confidence_threshold:.2f} threshold.",
+                })
+                return self._resolved(base, selected, llm.confidence, llm.reasoning,
+                                      "groq", fuzzy_ranked[:5], trace)
 
             suggested = [by_id[item_id] for item_id in llm.suggested_candidate_ids if item_id in by_id]
             if not suggested:
                 suggested = fuzzy_ranked[:3]
+            trace.append({
+                "stage": "Match validation",
+                "status": "rejected",
+                "detail": f"The returned item was missing from the available catalog or confidence was below the {self.confidence_threshold:.2f} threshold.",
+            })
             return MatchResult(status="UNRESOLVED", confidence=llm.confidence,
-                               match_source="groq", reason=llm.reasoning, candidates=suggested, **base)
+                               match_source="groq", reason=llm.reasoning, candidates=suggested,
+                               matching_trace=trace, **base)
         except Exception as exc:
             try:
                 db.rollback()
             except Exception:
                 pass
+            if trace[-1].get("stage") == "LLM request":
+                trace[-1]["status"] = "failed"
+                trace[-1]["detail"] = "Groq request did not return a valid match result."
+            trace.append({
+                "stage": "Matching error",
+                "status": "failed",
+                "detail": str(exc),
+            })
             return MatchResult(status="UNRESOLVED", reason=f"Automated matching unavailable: {exc}",
                                match_source="error",
-                               candidates=(candidates if "candidates" in locals() else []), **base)
+                               candidates=(candidates if "candidates" in locals() else []),
+                               matching_trace=trace, **base)
 
     @staticmethod
     def _resolved(base, candidate: CandidateItem, confidence: float, reason: str, match_source: str,
-                  candidates: Optional[List[CandidateItem]] = None) -> MatchResult:
+                  candidates: Optional[List[CandidateItem]] = None,
+                  trace: Optional[List[Dict[str, Any]]] = None) -> MatchResult:
         return MatchResult(status="MATCHED", godown_item_id=candidate.id, godown_item=candidate.item,
                            available_qty=candidate.quantity, unit_price=float(candidate.price),
                            gst_percentage=float(candidate.gst_percentage), confidence=confidence,
                            match_source=match_source,
-                           reason=reason, candidates=(candidates or [candidate])[:15], **base)   
+                           reason=reason, candidates=(candidates or [candidate])[:15],
+                           matching_trace=trace or [], **base)

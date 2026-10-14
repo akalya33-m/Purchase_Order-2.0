@@ -1,7 +1,7 @@
 <template>
   <div class="card-glass">
     <!-- Step 1: Customer Identity Selection -->
-    <div v-if="step === 1" class="step-container">
+    <div v-show="step === 1" class="step-container">
       <h3>Step 1: Select Customer Status</h3>
 
       <div class="toggle-group">
@@ -18,7 +18,7 @@
       </div>
 
       <!-- EXISTING CUSTOMER FORM -->
-      <div v-if="customerType === 'existing'" class="form-section">
+      <div v-show="customerType === 'existing'" class="form-section">
         <label>Enter Your Customer ID and Name:</label>
         <div class="form-row">
           <input v-model="existingId" placeholder="e.g. CUST-1001" />
@@ -28,7 +28,7 @@
       </div>
 
       <!-- NEW CUSTOMER FORM -->
-      <div v-if="customerType === 'new'" class="form-section">
+      <div v-show="customerType === 'new'" class="form-section">
         <h4>Register New Profile</h4>
         <div class="grid-form">
           <input v-model="newCust.name" placeholder="Full Name *" />
@@ -44,10 +44,12 @@
     </div>
 
     <!-- Step 2: Image OCR Scan & Resolution -->
-    <div v-if="step === 2" class="step-container">
+    <div v-show="step === 2" class="step-container">
       <div class="header-banner">
         <h3>Step 2: Upload Order Slip</h3>
-        <span class="badge">Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})</span>
+        <span v-if="verifiedCustomer" class="badge">
+          Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})
+        </span>
       </div>
       <div v-if="customerAddresses.length" class="form-section">
         <label for="delivery-address">Invoice delivery address:</label>
@@ -68,11 +70,56 @@
         <span>Confidence: {{ ocrMetrics.confidence.toFixed(2) }}%</span>
       </div>
 
+      <div v-if="recognizedLines.length" class="recognized-lines">
+        <h4>Text detected by OCR</h4>
+        <p class="matching-help">
+          These are the lines the handwriting reader detected. Lines marked “Not parsed” were not sent to item matching.
+          OCR can also miss an entire line, so compare this list with the uploaded slip before continuing.
+        </p>
+        <ul>
+          <li v-for="(line, idx) in recognizedLines" :key="idx">
+            <span>{{ line.text }}</span>
+            <span class="recognized-line-status">
+              {{ line.is_item_candidate ? 'Parsed as item' : 'Not parsed' }}
+              · {{ (Number(line.confidence || 0) * 100).toFixed(1) }}%
+            </span>
+          </li>
+        </ul>
+        <p v-if="ocrMetrics && ocrMetrics.extractionPercentage < 100" class="ocr-warning">
+          OCR parsed only {{ extractedItems.length }} item(s) from its detected text. Add all missing products below before continuing.
+        </p>
+      </div>
+
+      <p v-if="ocrMetrics && !extractedItems.length" class="ocr-warning">
+        OCR could not extract any complete item rows. Add each product from the original slip below.
+      </p>
+
+      <div v-if="ocrMetrics" class="manual-item-review">
+        <h4>Add a missed product from the godown catalog</h4>
+        <p class="matching-help">
+          Select the correct catalog product and quantity from the original slip. This adds it directly to the bill cart.
+        </p>
+        <div class="manual-item-controls">
+          <input v-model="catalogSearch" placeholder="Search godown products" autocomplete="off" />
+          <input v-model.number="reviewCatalogQuantity" type="number" min="1" aria-label="Quantity from original slip" />
+        </div>
+        <div v-if="catalogSearch.trim()" class="catalog-results">
+          <p v-if="filteredCatalog.length === 0">No matching items in available stock.</p>
+          <div v-for="stockItem in filteredCatalog" :key="stockItem.id" class="catalog-result">
+            <span>{{ stockItem.item }} <small>Available: {{ stockItem.quantity }} | ₹{{ stockItem.price }}</small></span>
+            <button class="btn-primary" @click="addCatalogItem(stockItem, reviewCatalogQuantity)">Add missing item</button>
+          </div>
+        </div>
+      </div>
+
       <div v-if="extractedItems.length > 0" class="extraction-review">
         <h4>Extracted Items and Matching Results</h4>
+        <p class="matching-help">
+          Expand “Matching trace” to see why an item was matched and whether the LLM returned a result.
+        </p>
         <table class="styled-table">
           <thead>
-            <tr><th>Extracted Text</th><th>Quantity</th><th>Result</th><th>Matched Catalog Item</th><th>Source</th></tr>
+            <tr><th>Extracted Text</th><th>Quantity</th><th>Result</th><th>Matched Catalog Item</th><th>Matching Trace</th></tr>
           </thead>
           <tbody>
             <tr v-for="(item, idx) in extractedItems" :key="idx">
@@ -80,7 +127,32 @@
               <td>{{ item.requested_qty }}</td>
               <td>{{ item.status }}</td>
               <td>{{ item.godown_item || 'Needs human decision' }}</td>
-              <td>{{ item.match_source || 'human review' }}</td>
+              <td>
+                <details class="matching-details">
+                  <summary>{{ item.match_source || 'human review' }} · {{ (Number(item.confidence || 0) * 100).toFixed(1) }}%</summary>
+                  <p><strong>Reason:</strong> {{ item.reason || 'No matching explanation was returned.' }}</p>
+                  <p v-if="item.match_source === 'groq'"><strong>LLM:</strong> Groq returned a match result.</p>
+                  <p v-else-if="item.match_source === 'error'"><strong>LLM:</strong> No successful LLM result was received. The error may have happened before an API request; see the reason above.</p>
+                  <p v-else-if="['database', 'override'].includes(item.match_source)"><strong>LLM:</strong> Not called; this item was resolved by an exact catalog match or approved override.</p>
+                  <p v-else><strong>LLM:</strong> No LLM result was returned for this item.</p>
+                  <p v-if="item.candidates && item.candidates.length"><strong>Candidate catalog items:</strong></p>
+                  <ul v-if="item.candidates && item.candidates.length">
+                    <li v-for="candidate in item.candidates" :key="candidate.id">
+                      {{ candidate.item }} — text similarity {{ (Number(candidate.similarity || 0) * 100).toFixed(1) }}%,
+                      stock {{ candidate.quantity }}, price ₹{{ candidate.price }}
+                    </li>
+                  </ul>
+                  <p v-else>No catalog candidates were returned.</p>
+                  <p class="matching-score-note">Candidate similarity is a text-ranking score, not LLM confidence.</p>
+                  <ol v-if="item.matching_trace && item.matching_trace.length" class="matching-steps">
+                    <li v-for="(traceStep, stepIndex) in item.matching_trace" :key="stepIndex">
+                      <strong>{{ traceStep.stage }} — {{ traceStep.status }}</strong>
+                      <p>{{ traceStep.detail }}</p>
+                      <pre v-if="traceStep.data">{{ formatMatchingTraceData(traceStep.data) }}</pre>
+                    </li>
+                  </ol>
+                </details>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -106,14 +178,17 @@
         </div>
       </div>
 
-      <div v-if="extractedItems.length > 0 && unresolvedItems.length === 0" class="next-bar">
-        <span>All extracted items were matched automatically.</span>
-        <button class="btn-success" @click="step = 3">Next: Review Billing</button>
+      <div v-if="ocrMetrics && unresolvedItems.length === 0" class="next-bar">
+        <label class="review-confirmation">
+          <input v-model="reviewConfirmed" type="checkbox" />
+          I compared the cart with the original slip and added all missed products and quantities.
+        </label>
+        <button class="btn-success" :disabled="!reviewConfirmed" @click="step = 3">Next: Review Billing</button>
       </div>
     </div>
 
     <!-- Step 3: Interactive Pre-Billing Cart -->
-    <div v-if="step === 3" class="step-container">
+    <div v-show="step === 3" class="step-container">
       <h3>Step 3: Pre-Billing Review & Stock Synchronization</h3>
       <div class="catalog-search">
         <label for="catalog-search">Add an item from the catalog</label>
@@ -179,7 +254,10 @@ export default {
       selectedFile: null,
       loading: false,
       cart: [],
+      reviewCatalogQuantity: 1,
+      reviewConfirmed: false,
       extractedItems: [],
+      recognizedLines: [],
       ocrMetrics: null,
       unresolvedItems: [],
       godownCatalog: [],
@@ -202,6 +280,9 @@ export default {
     }
   },
   methods: {
+    formatMatchingTraceData(data) {
+      return JSON.stringify(data, null, 2);
+    },
     async readResponse(res) {
       const text = await res.text();
       try {
@@ -258,6 +339,7 @@ export default {
     onFileSelected(e) { this.selectedFile = e.target.files[0]; },
     async scanSlip() {
       this.loading = true;
+      this.reviewConfirmed = false;
       const formData = new FormData();
       formData.append('file', this.selectedFile);
 
@@ -265,6 +347,7 @@ export default {
       const data = await res.json();
       
       this.extractedItems = data.extracted_items || [];
+      this.recognizedLines = data.recognized_lines || [];
       this.ocrMetrics = {
         extractionPercentage: Number(data.extraction_percentage || 0),
         confidence: Number(data.ocr_confidence || 0) * 100
@@ -285,39 +368,52 @@ export default {
     },
     applyReplacement(item, idx) {
       const g = item.selectedReplacement;
+      const existingRow = this.cart.find(row => row.item_name.toLocaleLowerCase() === g.item.toLocaleLowerCase());
+      const alreadyInCart = existingRow ? existingRow.quantity : 0;
+      if (alreadyInCart + item.requested_qty > g.quantity) {
+        this.error = `Only ${g.quantity - alreadyInCart} units of ${g.item} remain available for this order.`;
+        return;
+      }
       this.cart.push({
         item_name: g.item,
-        quantity: Math.min(item.requested_qty, g.quantity),
+        quantity: item.requested_qty,
         unit_price: parseFloat(g.price),
         gst_percentage: parseFloat(g.gst_percentage),
         original_qty: item.requested_qty
       });
+      this.error = null;
+      this.reviewConfirmed = false;
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.step = 3;
     },
     skipItem(idx) {
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.step = 3;
+      this.reviewConfirmed = false;
     },
-    addCatalogItem(stockItem) {
+    addCatalogItem(stockItem, quantity = 1) {
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > stockItem.quantity) {
+        this.error = `Enter a quantity between 1 and ${stockItem.quantity} for ${stockItem.item}.`;
+        return;
+      }
       const existingRow = this.cart.find(row => row.item_name.toLocaleLowerCase() === stockItem.item.toLocaleLowerCase());
       if (existingRow) {
-        if (existingRow.quantity >= stockItem.quantity) {
+        if (existingRow.quantity + quantity > stockItem.quantity) {
           this.error = `Only ${stockItem.quantity} units of ${stockItem.item} are available.`;
           return;
         }
-        existingRow.quantity += 1;
+        existingRow.quantity += quantity;
         this.onQuantityChange(existingRow);
       } else {
         this.cart.push({
           item_name: stockItem.item,
-          quantity: 1,
+          quantity,
           unit_price: Number(stockItem.price),
           gst_percentage: Number(stockItem.gst_percentage),
-          original_qty: 1
+          original_qty: quantity
         });
       }
       this.error = null;
+      this.reviewCatalogQuantity = 1;
+      this.reviewConfirmed = false;
     },
     onQuantityChange(row) {
       this.editLogs.push({
@@ -399,6 +495,27 @@ export default {
 .styled-table { width: 100%; border-collapse: collapse; margin-top: 20px; }
 .styled-table th, .styled-table td { padding: 12px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: left; }
 .styled-table input { width: 70px; padding: 6px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; }
+.matching-help, .matching-score-note { color: #94a3b8; font-size: 0.85rem; margin-top: 8px; }
+.matching-details { min-width: 220px; }
+.matching-details summary { cursor: pointer; color: #93c5fd; }
+.matching-details p, .matching-details ul { margin-top: 8px; }
+.matching-details ul { padding-left: 20px; }
+.matching-details li { margin-top: 4px; }
+.matching-steps { margin: 12px 0 0; padding-left: 22px; }
+.matching-steps > li { margin-top: 10px; }
+.matching-steps pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #0f172a; padding: 10px; border-radius: 6px; font-size: 0.75rem; margin-top: 6px; }
+.recognized-lines { margin-top: 20px; padding: 16px; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; background: rgba(15,23,42,0.45); }
+.recognized-lines ul { list-style: none; margin-top: 10px; }
+.recognized-lines li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.recognized-line-status { color: #94a3b8; white-space: nowrap; }
+.ocr-warning { margin-top: 12px; color: #fbbf24; }
+.manual-item-review { margin-top: 16px; padding: 16px; border: 1px solid rgba(59,130,246,0.35); border-radius: 10px; background: rgba(37,99,235,0.08); }
+.manual-item-controls { display: flex; gap: 10px; margin-top: 10px; }
+.manual-item-controls input { padding: 10px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 6px; }
+.manual-item-controls input:first-child { flex: 1; }
+.manual-item-controls input[type="number"] { width: 120px; }
+.review-confirmation { display: flex; align-items: center; gap: 8px; }
+.review-confirmation input { width: 18px; height: 18px; }
 .total-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .next-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .badge { background: #3b82f6; padding: 4px 8px; border-radius: 4px; font-size: 0.85rem; }
