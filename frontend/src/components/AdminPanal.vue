@@ -1,5 +1,28 @@
 <template>
   <div class="card-glass">
+    <div v-if="!accessGranted" class="modal-overlay">
+      <div class="modal-card">
+        <h4>🔐 Access Admin Panel</h4>
+        <p>Select role and enter password to continue.</p>
+        <select v-model="entryRole" class="modal-input">
+          <option value="admin">Admin</option>
+          <option value="authorized_person">Authorized Person</option>
+        </select>
+        <input
+          type="password"
+          v-model="entryPassword"
+          placeholder="Enter Password"
+          class="modal-input"
+          @keyup.enter="verifyEntryAccess"
+        />
+        <div class="modal-actions">
+          <button class="btn-primary" @click="verifyEntryAccess">Enter Admin Page</button>
+        </div>
+        <p v-if="entryError" class="error-text">{{ entryError }}</p>
+      </div>
+    </div>
+
+    <template v-if="accessGranted">
     <h3>Admin Control & Inventory Management</h3>
 
     <!-- Navigation Tabs -->
@@ -31,7 +54,8 @@
             <th>Stock Qty</th>
             <th>Price (₹)</th>
             <th>GST %</th>
-            <th>Action</th>
+            <th>Update</th>
+            <th>Delete</th>
           </tr>
         </thead>
         <tbody>
@@ -42,7 +66,10 @@
             <td><input type="number" step="0.01" v-model.number="s.price" class="inline-input" min="0" /></td>
             <td><input type="number" step="0.01" v-model.number="s.gst_percentage" class="inline-input" min="0" />%</td>
             <td>
-              <button class="btn-success" @click="openPasswordModal('update', s)">Save Changes</button>
+              <button class="btn-success" @click="executeStockAction('update', s)">Save Changes</button>
+            </td>
+            <td>
+              <button class="btn-danger" @click="executeStockAction('delete', s)">Delete Item</button>
             </td>
           </tr>
         </tbody>
@@ -70,7 +97,7 @@
           <input type="number" step="0.01" v-model.number="newItem.gst_percentage" placeholder="18.00" min="0" />
         </div>
       </div>
-      <button class="btn-primary" @click="openPasswordModal('add')">Add Item to Inventory</button>
+      <button class="btn-primary" @click="executeStockAction('add')">Add Item to Inventory</button>
     </div>
 
     <!-- TAB 3: REGISTER / COMPLETE CUSTOMER PROFILE -->
@@ -134,32 +161,20 @@
       </table>
     </div>
 
-    <!-- ADMIN PASSWORD AUTHENTICATION MODAL -->
-    <div v-if="showPasswordModal" class="modal-overlay">
-      <div class="modal-card">
-        <h4>🔐 Admin Security Authorization</h4>
-        <p>Enter your administrative password to execute this operation:</p>
-        <input 
-          type="password" 
-          v-model="adminPassword" 
-          placeholder="Enter Admin Password" 
-          class="modal-input" 
-          @keyup.enter="confirmAction"
-        />
-        
-        <div class="modal-actions">
-          <button class="btn-primary" @click="confirmAction">Confirm & Apply</button>
-          <button class="btn-danger" @click="closeModal">Cancel</button>
-        </div>
-        <p v-if="authError" class="error-text">{{ authError }}</p>
-      </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <script>
 export default {
   name: 'AdminDashboard',
+  props: { active: { type: Boolean, default: true } },
+  watch: {
+    // Password is required every time the admin tab is entered; drafts in the forms are kept in memory.
+    active(isActive) {
+      if (!isActive) this.lockAccess();
+    }
+  },
   data() {
     return {
       activeTab: 'stock',
@@ -167,17 +182,46 @@ export default {
       audit: [],
       newItem: { item: '', quantity: 0, price: 0, gst_percentage: 18.0 },
       custForm: { id: '', name: '', email: '', gst_number: '', address: '', address2: '' },
-      showPasswordModal: false,
-      adminPassword: '',
-      actionType: null, // 'add' or 'update'
-      selectedItem: null,
-      authError: null
+      accessGranted: false,
+      entryRole: 'admin',
+      entryPassword: '',
+      entryError: null,
+      sessionRole: 'admin',
+      sessionPassword: '',
     }
   },
   mounted() {
-    this.loadAdminData();
+    this.accessGranted = false;
   },
   methods: {
+    lockAccess() {
+      this.accessGranted = false;
+      this.entryPassword = '';
+      this.entryError = null;
+      this.sessionPassword = '';
+    },
+    async verifyEntryAccess() {
+      if (!this.entryPassword) {
+        this.entryError = "Password is required.";
+        return;
+      }
+      this.entryError = null;
+      try {
+        const res = await fetch('/api/admin/auth/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: this.entryRole, password: this.entryPassword })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Access denied.");
+        this.accessGranted = true;
+        this.sessionRole = this.entryRole;
+        this.sessionPassword = this.entryPassword;
+        this.loadAdminData();
+      } catch (err) {
+        this.entryError = err.message;
+      }
+    },
     async loadAdminData() {
       try {
         const resS = await fetch('/api/admin/stock');
@@ -189,69 +233,59 @@ export default {
         console.error("Failed to load admin data:", err);
       }
     },
-    openPasswordModal(type, item = null) {
-      this.actionType = type;
-      this.selectedItem = item;
-      this.adminPassword = '';
-      this.authError = null;
-      this.showPasswordModal = true;
-    },
-    closeModal() {
-      this.showPasswordModal = false;
-      this.adminPassword = '';
-      this.authError = null;
-    },
-    async confirmAction() {
-      if (!this.adminPassword) {
-        this.authError = "Admin password is required.";
-        return;
-      }
-
+    async executeStockAction(actionType, selectedItem = null) {
       try {
-        if (this.actionType === 'add') {
+        let res;
+        if (actionType === 'add') {
           if (!this.newItem.item) throw new Error("Item name cannot be empty.");
-
-          const res = await fetch('/api/admin/stock/add', {
+          res = await fetch('/api/admin/stock/add', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              password: this.adminPassword,
+              password: this.sessionPassword,
+              role: this.sessionRole,
               item: this.newItem.item,
               quantity: this.newItem.quantity,
               price: this.newItem.price,
               gst_percentage: this.newItem.gst_percentage
             })
           });
-
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.detail || "Failed to add new item.");
-
-          alert(data.message);
-          this.newItem = { item: '', quantity: 0, price: 0, gst_percentage: 18.0 };
-        } 
-        else if (this.actionType === 'update') {
-          const res = await fetch('/api/admin/stock/update', {
+        } else if (actionType === 'update') {
+          res = await fetch('/api/admin/stock/update', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              password: this.adminPassword,
-              item_id: this.selectedItem.id,
-              quantity: this.selectedItem.quantity,
-              price: this.selectedItem.price,
-              gst_percentage: this.selectedItem.gst_percentage
+              password: this.sessionPassword,
+              role: this.sessionRole,
+              item_id: selectedItem.id,
+              quantity: selectedItem.quantity,
+              price: selectedItem.price,
+              gst_percentage: selectedItem.gst_percentage
             })
           });
-
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.detail || "Failed to update item.");
-
-          alert(data.message);
+        } else if (actionType === 'delete') {
+          res = await fetch('/api/admin/stock/delete', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              password: this.sessionPassword,
+              role: this.sessionRole,
+              item_id: selectedItem.id
+            })
+          });
+        } else {
+          throw new Error("Unsupported admin stock action.");
         }
 
-        this.closeModal();
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to process stock action.");
+        alert(data.message);
+        if (actionType === 'add') {
+          this.newItem = { item: '', quantity: 0, price: 0, gst_percentage: 18.0 };
+        }
         this.loadAdminData();
       } catch (err) {
-        this.authError = err.message;
+        alert(err.message);
       }
     },
     async registerCustomer() {

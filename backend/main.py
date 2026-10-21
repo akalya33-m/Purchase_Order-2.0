@@ -12,6 +12,7 @@ from backend import smtp_service
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+AUTHORIZED_PASSWORD = os.getenv("AUTHORIZED_PASSWORD", "worker123")
 app = FastAPI(title="Stationery Inventory & Billing System API")
 matcher = HybridMatcher()
 
@@ -82,6 +83,7 @@ class FinalizeOrderRequest(BaseModel):
     items: List[CartItem]
     edit_logs: List[PreBillingEditRequest] = []
 class UpdateStockRequest(BaseModel):
+    role: str = "admin"
     password: str
     item_id: int
     quantity: int
@@ -89,20 +91,53 @@ class UpdateStockRequest(BaseModel):
     price: float
 
 class AddStockRequest(BaseModel):
+    role: str = "admin"
     password: str
     item: str
     quantity: int
     price: float
     gst_percentage: float
+
+class DeleteStockRequest(BaseModel):
+    role: str = "admin"
+    password: str
+    item_id: int
+
+class AdminAuthRequest(BaseModel):
+    role: str = "admin"
+    password: str
+
+class CustomerProfileUpdateRequest(BaseModel):
+    customer_id: str
+    current_name: str
+    name: Optional[str] = ""
+    email: Optional[str] = ""
+    address: Optional[str] = ""
+    address2: Optional[str] = ""
+    gst_number: Optional[str] = ""
 # API Endpoints
 
 def normalize_customer_value(value):
     return " ".join(str(value or "").split()).casefold()
 
+
+def authorize_stock_operator(role: str, password: str):
+    normalized_role = (role or "").strip().lower()
+    if normalized_role not in {"admin", "authorized_person"}:
+        raise HTTPException(status_code=400, detail="Invalid role. Use 'admin' or 'authorized_person'.")
+    expected_password = ADMIN_PASSWORD if normalized_role == "admin" else AUTHORIZED_PASSWORD
+    if password != expected_password:
+        raise HTTPException(status_code=401, detail=f"Unauthorized: Invalid password for role '{normalized_role}'.")
+    return normalized_role
+
+@app.post("/admin/auth/verify")
+def verify_admin_access(req: AdminAuthRequest):
+    role = authorize_stock_operator(req.role, req.password)
+    return {"status": "SUCCESS", "role": role}
+
 @app.put("/admin/stock/update")
 def update_stock_item(req: UpdateStockRequest, db=Depends(get_db)):
-    if req.password != ADMIN_PASSWORD:
-        raise HTTPException(status_code=401, detail="Unauthorized: Invalid Admin Password.")
+    authorize_stock_operator(req.role, req.password)
         
     cursor = db.cursor()
     try:
@@ -120,8 +155,7 @@ def update_stock_item(req: UpdateStockRequest, db=Depends(get_db)):
 
 @app.post("/admin/stock/add")
 def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
-    if req.password != ADMIN_PASSWORD:
-        raise HTTPException(status_code=401, detail="Unauthorized: Invalid Admin Password.")
+    authorize_stock_operator(req.role, req.password)
         
     cursor = db.cursor()
     try:
@@ -132,6 +166,26 @@ def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
         )
         db.commit()
         return {"status": "SUCCESS", "message": f"Added '{req.item}' to godown catalog!"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/admin/stock/delete")
+def delete_stock_item(req: DeleteStockRequest, db=Depends(get_db)):
+    authorize_stock_operator(req.role, req.password)
+    cursor = db.cursor()
+    try:
+        cursor.execute("SELECT item FROM godown_stock WHERE id = %s", (req.item_id,))
+        existing = cursor.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Stock item not found.")
+        cursor.execute("DELETE FROM godown_stock WHERE id = %s", (req.item_id,))
+        db.commit()
+        return {"status": "SUCCESS", "message": f"Deleted '{existing['item']}' from godown catalog."}
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
@@ -219,7 +273,9 @@ def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get
                 (auto_id, customer_name, customer_email, customer_addresses[0], customer_addresses[1], req.gst_number),
         )
         cursor.execute(
-            "INSERT INTO customer_purchase_counts (customer_id, total_order_count, customer_type) VALUES (%s, 0, 'NEW')",
+            """INSERT INTO customer_purchase_counts
+               (customer_id, total_order_count, customer_type, first_purchase_date)
+               VALUES (%s, 0, 'NEW', CURRENT_DATE)""",
             (auto_id,)
         )
         db.commit()
@@ -233,6 +289,50 @@ def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get
             "message": f"Welcome! Your Auto-Generated ID is {auto_id}.",
             "customer": new_cust
         }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/customer/update-profile")
+def update_customer_profile(req: CustomerProfileUpdateRequest, db=Depends(get_db)):
+    if not req.customer_id or not req.current_name:
+        raise HTTPException(status_code=400, detail="Customer ID and current name are required.")
+
+    cursor = db.cursor()
+    try:
+        cursor.execute("SELECT * FROM customer_details WHERE UPPER(TRIM(id)) = UPPER(%s) FOR UPDATE", (req.customer_id.strip(),))
+        customer = cursor.fetchone()
+        if not customer:
+            raise HTTPException(status_code=404, detail="Customer ID not found.")
+        if normalize_customer_value(customer["name"]) != normalize_customer_value(req.current_name):
+            raise HTTPException(status_code=403, detail="Customer ID and current name do not match.")
+
+        next_name = " ".join((req.name or customer["name"] or "").split())
+        next_email = (req.email or customer["email"] or "").strip()
+        if not next_name or not next_email:
+            raise HTTPException(status_code=400, detail="Name and email cannot be empty.")
+
+        cursor.execute(
+            """UPDATE customer_details
+               SET name = %s, email = %s, address = %s, address2 = %s, gst_number = %s
+               WHERE id = %s""",
+            (
+                next_name,
+                next_email,
+                (req.address if req.address is not None else customer.get("address")) or "",
+                (req.address2 if req.address2 is not None else customer.get("address2")) or "",
+                (req.gst_number if req.gst_number is not None else customer.get("gst_number")) or "",
+                customer["id"],
+            ),
+        )
+        db.commit()
+        cursor.execute("SELECT * FROM customer_details WHERE id = %s", (customer["id"],))
+        updated = cursor.fetchone()
+        return {"status": "SUCCESS", "message": "Profile updated successfully.", "customer": updated}
     except HTTPException:
         db.rollback()
         raise
@@ -261,7 +361,10 @@ def register_customer(cust: AdminCustomerRegister, db=Depends(get_db)):
                 (cust.id.strip(), cust.name.strip(), cust.email.strip(), cust.address, cust.address2, cust.gst_number),
             )
         cursor.execute(
-            "INSERT INTO customer_purchase_counts (customer_id, total_order_count, customer_type) VALUES (%s, 0, 'NEW') ON CONFLICT DO NOTHING",
+            """INSERT INTO customer_purchase_counts
+               (customer_id, total_order_count, customer_type, first_purchase_date)
+               VALUES (%s, 0, 'NEW', CURRENT_DATE)
+               ON CONFLICT DO NOTHING""",
             (cust.id.strip(),)
         )
         db.commit()
@@ -296,8 +399,30 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
 
         ocr_processor = ocr_engine.InvoiceOCREngine()
         extracted_raw = ocr_processor.extract_items_from_image(temp_path)
+        recognized_lines = ocr_processor.recognized_lines
+        unparsed_lines = [
+            {
+                "line_index": index,
+                "text": line["text"],
+                "parser_reason": line.get("parse_reason"),
+            }
+            for index, line in enumerate(recognized_lines)
+            if not line.get("is_item_candidate")
+        ]
+        if unparsed_lines:
+            try:
+                groq_explanations = matcher.llm_client.explain_unparsed_lines(unparsed_lines)
+                for line in unparsed_lines:
+                    recognized_lines[line["line_index"]]["groq_reasoning"] = groq_explanations[line["line_index"]]
+                    recognized_lines[line["line_index"]]["groq_status"] = "received"
+            except RuntimeError as exc:
+                for line in unparsed_lines:
+                    recognized_lines[line["line_index"]]["groq_status"] = "failed"
+                    recognized_lines[line["line_index"]]["groq_error"] = str(exc)
+
         surrounding_items = [str(item["item_name"]) for item in extracted_raw]
         processed_items = []
+        requested_by_item = {}
 
         for item in extracted_raw:
             result = matcher.match_item(
@@ -308,9 +433,19 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
                 item.get("bounding_box"),
             )
             result_data = result.model_dump(mode="json", exclude_none=True)
-            if result.status == "MATCHED" and result.available_qty < result.requested_qty:
-                result_data["status"] = "UNRESOLVED"
-                result_data["reason"] = f"Insufficient stock (Available: {result.available_qty})"
+            if result.status == "MATCHED":
+                # Several slip lines can request the same godown item; check the running total, not each line alone.
+                total_requested = requested_by_item.get(result.godown_item_id, 0) + result.requested_qty
+                requested_by_item[result.godown_item_id] = total_requested
+                if result.available_qty <= 0:
+                    result_data["status"] = "UNRESOLVED"
+                    result_data["reason"] = f"'{result.godown_item}' is out of stock in the godown."
+                elif total_requested > result.available_qty:
+                    result_data["status"] = "UNRESOLVED"
+                    result_data["reason"] = (
+                        f"Insufficient stock (Available: {result.available_qty}, "
+                        f"Requested across slip: {total_requested})"
+                    )
             processed_items.append(result_data)
 
         cursor = db.cursor()
@@ -320,6 +455,7 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
         )
         return {
             "extracted_items": processed_items,
+            "recognized_lines": recognized_lines,
             "extraction_percentage": ocr_processor.extraction_percentage,
             "ocr_confidence": ocr_processor.confidence,
             "available_godown_catalog": cursor.fetchall(),

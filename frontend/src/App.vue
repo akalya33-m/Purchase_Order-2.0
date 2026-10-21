@@ -19,8 +19,9 @@
     </header>
 
     <main class="viewport">
-      <CustomerKiosk v-if="currentTab === 'customer'" />
-      <AdminDashboard v-if="currentTab === 'admin'" />
+      <!-- v-show keeps both tabs mounted so entered details survive tab switches -->
+      <CustomerKiosk v-show="currentTab === 'customer'" />
+      <AdminDashboard v-show="currentTab === 'admin'" :active="currentTab === 'admin'" />
     </main>
   </div>
 </template>

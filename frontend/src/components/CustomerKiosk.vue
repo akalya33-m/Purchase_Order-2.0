@@ -24,6 +24,21 @@
           <input v-model="existingId" placeholder="e.g. CUST-1001" />
           <input v-model="existingName" placeholder="Full Name" />
           <button class="btn-primary" @click="handleVerifyExisting">Verify & Proceed</button>
+          <button class="btn-success" @click="loadExistingForEdit">Load for Update</button>
+        </div>
+        <div v-if="showProfileEditor" class="profile-editor">
+          <h4>Update Existing Profile</h4>
+          <div class="grid-form">
+            <input v-model="profileEditForm.name" placeholder="Full Name *" />
+            <input v-model="profileEditForm.email" placeholder="Email Address *" />
+            <input v-model="profileEditForm.gst_number" placeholder="Govt GST Number (Optional)" />
+            <textarea v-model="profileEditForm.address" placeholder="House Address 1"></textarea>
+            <textarea v-model="profileEditForm.address2" placeholder="House Address 2 (Optional)"></textarea>
+          </div>
+          <div class="profile-editor-actions">
+            <button class="btn-primary" @click="saveProfileUpdates">Save Profile Updates</button>
+            <button class="btn-success" @click="handleVerifyExisting">Proceed to OCR</button>
+          </div>
         </div>
       </div>
 
@@ -68,19 +83,53 @@
         <span>Confidence: {{ ocrMetrics.confidence.toFixed(2) }}%</span>
       </div>
 
-      <div v-if="extractedItems.length > 0" class="extraction-review">
+      <div v-if="matchingResultRows.length > 0" class="extraction-review">
         <h4>Extracted Items and Matching Results</h4>
+        <p class="matching-help">
+          Expand the matching result to see why each line was parsed or not parsed.
+        </p>
         <table class="styled-table">
           <thead>
-            <tr><th>Extracted Text</th><th>Quantity</th><th>Result</th><th>Matched Catalog Item</th><th>Source</th></tr>
+            <tr><th>Extracted Text</th><th>Quantity</th><th>Result</th><th>Matched Catalog Item</th><th>Matching Trace</th></tr>
           </thead>
           <tbody>
-            <tr v-for="(item, idx) in extractedItems" :key="idx">
+            <tr v-for="(item, idx) in matchingResultRows" :key="item.rowKey || idx">
               <td>{{ item.extracted_name }}</td>
-              <td>{{ item.requested_qty }}</td>
-              <td>{{ item.status }}</td>
-              <td>{{ item.godown_item || 'Needs human decision' }}</td>
-              <td>{{ item.match_source || 'human review' }}</td>
+              <td>{{ item.rowType === 'not-parsed' ? '—' : item.requested_qty }}</td>
+              <td>{{ item.status === 'MATCHED' ? 'MATCHED' : 'UNMATCHED' }}</td>
+              <td>{{ item.godown_item || (item.rowType === 'not-parsed' ? '—' : 'Needs human decision') }}</td>
+              <td>
+                <details v-if="item.rowType === 'not-parsed'" class="matching-details">
+                  <summary>groq · {{ item.groq_reasoning ? 'explanation' : 'unavailable' }}</summary>
+                  <p v-if="item.parse_reason"><strong>Parser:</strong> {{ item.parse_reason }}</p>
+                  <p v-if="item.groq_reasoning"><strong>Groq reason:</strong> {{ item.groq_reasoning }}</p>
+                  <p v-else><strong>Groq reason unavailable:</strong> {{ item.groq_error || 'No explanation was returned.' }}</p>
+                </details>
+                <details v-else class="matching-details">
+                  <summary>{{ item.match_source || 'human review' }} · {{ (Number(item.confidence || 0) * 100).toFixed(1) }}%</summary>
+                  <p><strong>{{ item.match_source === 'groq' ? 'Groq reason' : 'Reason' }}:</strong> {{ item.reason || 'No matching explanation was returned.' }}</p>
+                  <p v-if="item.match_source === 'groq'"><strong>LLM:</strong> Groq returned a match result.</p>
+                  <p v-else-if="item.match_source === 'error'"><strong>LLM:</strong> No successful LLM result was received.</p>
+                  <p v-else-if="['database', 'override'].includes(item.match_source)"><strong>LLM:</strong> Not called; resolved from exact/override match.</p>
+                  <p v-else><strong>LLM:</strong> No LLM result was returned.</p>
+                  <p v-if="item.candidates && item.candidates.length"><strong>Candidate catalog items:</strong></p>
+                  <ul v-if="item.candidates && item.candidates.length">
+                    <li v-for="candidate in item.candidates" :key="candidate.id">
+                      {{ candidate.item }} — text similarity {{ (Number(candidate.similarity || 0) * 100).toFixed(1) }}%,
+                      stock {{ candidate.quantity }}, price ₹{{ candidate.price }}
+                    </li>
+                  </ul>
+                  <p v-else>No catalog candidates were returned.</p>
+                  <p class="matching-score-note">Candidate similarity is a text-ranking score, not LLM confidence.</p>
+                  <ol v-if="item.matching_trace && item.matching_trace.length" class="matching-steps">
+                    <li v-for="(traceStep, stepIndex) in item.matching_trace" :key="stepIndex">
+                      <strong>{{ traceStep.stage }} — {{ traceStep.status }}</strong>
+                      <p>{{ traceStep.detail }}</p>
+                      <pre v-if="traceStep.data">{{ formatMatchingTraceData(traceStep.data) }}</pre>
+                    </li>
+                  </ol>
+                </details>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -90,23 +139,40 @@
       <div v-if="unresolvedItems.length > 0" class="resolution-section">
         <h4>⚠️ Action Required: Resolve Unmatched / Out-of-Stock Items</h4>
         <div v-for="(item, idx) in unresolvedItems" :key="idx" class="resolution-card">
-          <p><strong>Extracted Item:</strong> "{{ item.extracted_name }}" (Requested: {{ item.requested_qty }})</p>
-          <p class="reason-text">Reason: {{ item.reason }}</p>
+          <p>
+            <strong>Extracted Item:</strong> "{{ item.extracted_name }}"
+            <span v-if="item.requested_qty"> (Requested: {{ item.requested_qty }})</span>
+          </p>
+          <p class="reason-text">Reason: {{ unresolvedReason(item) }}</p>
 
           <div class="resolution-actions">
-            <select v-model="item.selectedReplacement">
-              <option disabled value="">Choose replacement from Godown</option>
-              <option v-for="g in godownCatalog" :key="g.item" :value="g">
-                {{ g.item }} (Available: {{ g.quantity }} | ₹{{ g.price }})
-              </option>
-            </select>
-            <button class="btn-primary" :disabled="!item.selectedReplacement" @click="applyReplacement(item, idx)">Replace Item</button>
+            <button class="btn-primary" @click="item.showSearch = !item.showSearch">Replace Item</button>
             <button class="btn-warning" @click="skipItem(idx)">Skip Item</button>
+          </div>
+          <div v-if="item.showSearch" class="replacement-search">
+            <input
+              v-model="item.searchText"
+              class="replacement-search-input"
+              placeholder="Search by item spelling..."
+              autocomplete="off"
+            />
+            <div v-if="item.searchText && replacementCandidates(item).length" class="catalog-results">
+              <button
+                type="button"
+                v-for="candidate in replacementCandidates(item)"
+                :key="candidate.id"
+                class="catalog-result replacement-result"
+                @click="applyReplacement(item, idx, candidate)"
+              >
+                <span>{{ candidate.item }} <small>Available: {{ candidate.quantity }} | ₹{{ candidate.price }}</small></span>
+              </button>
+            </div>
+            <p v-else-if="item.searchText" class="no-result-text">No similar items found in godown stock.</p>
           </div>
         </div>
       </div>
 
-      <div v-if="extractedItems.length > 0 && unresolvedItems.length === 0" class="next-bar">
+      <div v-if="matchingResultRows.length > 0 && unresolvedItems.length === 0" class="next-bar">
         <span>All extracted items were matched automatically.</span>
         <button class="btn-success" @click="step = 3">Next: Review Billing</button>
       </div>
@@ -171,6 +237,8 @@ export default {
       customerType: 'existing',
       existingId: '',
       existingName: '',
+      showProfileEditor: false,
+      profileEditForm: { name: '', email: '', gst_number: '', address: '', address2: '' },
       newCust: { name: '', email: '', gst_number: '', address: '', address2: '' },
       verifiedCustomer: null,
       selectedAddress: '',
@@ -178,8 +246,10 @@ export default {
       error: null,
       selectedFile: null,
       loading: false,
+      scanGuardId: null,
       cart: [],
       extractedItems: [],
+      recognizedLines: [],
       ocrMetrics: null,
       unresolvedItems: [],
       godownCatalog: [],
@@ -198,10 +268,41 @@ export default {
       return this.godownCatalog.filter(item => item.item.toLocaleLowerCase().includes(search));
     },
     grandTotal() {
-      return this.cart.reduce((sum, r) => sum + (r.quantity * r.unit_price * (1 + r.gst_percentage / 100)), 0);
+      return this.cart.reduce((sum, r) => {
+        const qty = this.normalizeQuantity(r.quantity);
+        return sum + (qty * r.unit_price * (1 + r.gst_percentage / 100));
+      }, 0);
+    },
+    matchingResultRows() {
+      if (!this.recognizedLines.length) return this.extractedItems;
+      let itemIndex = 0;
+      const rows = this.recognizedLines.map((line, lineIndex) => {
+        if (line.is_item_candidate) {
+          return this.extractedItems[itemIndex++] || null;
+        }
+        return {
+          rowKey: `unparsed-${lineIndex}`,
+          rowType: 'not-parsed',
+          extracted_name: line.text,
+          requested_qty: null,
+          status: 'UNMATCHED',
+          parse_reason: line.parse_reason,
+          groq_reasoning: line.groq_reasoning,
+          groq_error: line.groq_error
+        };
+      }).filter(Boolean);
+      return rows.concat(this.extractedItems.slice(itemIndex));
     }
   },
   methods: {
+    normalizeQuantity(value) {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0) return 1;
+      return Math.floor(parsed);
+    },
+    formatMatchingTraceData(data) {
+      return JSON.stringify(data, null, 2);
+    },
     async readResponse(res) {
       const text = await res.text();
       try {
@@ -226,6 +327,63 @@ export default {
         this.verifiedCustomer = data.customer;
         this.selectedAddress = data.customer.address || data.customer.address2 || '';
         this.step = 2;
+      } catch (err) {
+        this.error = err.message;
+      }
+    },
+    async loadExistingForEdit() {
+      if (!this.existingId.trim() || !this.existingName.trim()) {
+        this.error = "Please enter your Customer ID and name.";
+        return;
+      }
+      this.error = null;
+      try {
+        const res = await fetch('/api/customer/verify-or-register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_new: false, customer_id: this.existingId, name: this.existingName })
+        });
+        const data = await this.readResponse(res);
+        if (!res.ok) throw new Error(data.detail || "Verification failed");
+        this.verifiedCustomer = data.customer;
+        this.profileEditForm = {
+          name: data.customer.name || '',
+          email: data.customer.email || '',
+          gst_number: data.customer.gst_number || '',
+          address: data.customer.address || '',
+          address2: data.customer.address2 || ''
+        };
+        this.showProfileEditor = true;
+      } catch (err) {
+        this.error = err.message;
+      }
+    },
+    async saveProfileUpdates() {
+      if (!this.existingId.trim() || !this.existingName.trim()) {
+        this.error = "Customer ID and current name are required.";
+        return;
+      }
+      if (!this.profileEditForm.name.trim() || !this.profileEditForm.email.trim()) {
+        this.error = "Name and email are required.";
+        return;
+      }
+      this.error = null;
+      try {
+        const res = await fetch('/api/customer/update-profile', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customer_id: this.existingId,
+            current_name: this.existingName,
+            ...this.profileEditForm
+          })
+        });
+        const data = await this.readResponse(res);
+        if (!res.ok) throw new Error(data.detail || "Profile update failed");
+        this.verifiedCustomer = data.customer;
+        this.existingName = data.customer.name;
+        this.selectedAddress = data.customer.address || data.customer.address2 || '';
+        alert(data.message || "Profile updated successfully.");
       } catch (err) {
         this.error = err.message;
       }
@@ -257,40 +415,114 @@ export default {
     },
     onFileSelected(e) { this.selectedFile = e.target.files[0]; },
     async scanSlip() {
+      if (!this.selectedFile) {
+        this.error = 'Please choose an image file before scanning.';
+        return;
+      }
       this.loading = true;
-      const formData = new FormData();
-      formData.append('file', this.selectedFile);
-
-      const res = await fetch('/api/ocr/scan', { method: 'POST', body: formData });
-      const data = await res.json();
-      
-      this.extractedItems = data.extracted_items || [];
-      this.ocrMetrics = {
-        extractionPercentage: Number(data.extraction_percentage || 0),
-        confidence: Number(data.ocr_confidence || 0) * 100
-      };
-      this.godownCatalog = data.available_godown_catalog || [];
-      this.cart = this.extractedItems
-        .filter(i => i.status === 'MATCHED')
-        .map(i => ({
-          item_name: i.godown_item,
-          quantity: i.requested_qty,
-          unit_price: i.unit_price,
-          gst_percentage: i.gst_percentage,
-          original_qty: i.requested_qty
-        }));
-      
-      this.unresolvedItems = this.extractedItems.filter(i => i.status === 'UNRESOLVED');
-      this.loading = false;
+      this.error = null;
+      if (this.scanGuardId) clearTimeout(this.scanGuardId);
+      this.scanGuardId = setTimeout(() => {
+        this.loading = false;
+        this.error = 'OCR scan timed out. Please try again with a clearer image.';
+      }, 130000);
+      try {
+        const formData = new FormData();
+        formData.append('file', this.selectedFile);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 120000);
+        let res;
+        try {
+          res = await fetch('/api/ocr/scan', { method: 'POST', body: formData, signal: controller.signal });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+        const data = await this.readResponse(res);
+        if (!res.ok) throw new Error(data.detail || 'OCR scan failed.');
+        
+        this.extractedItems = data.extracted_items || [];
+        this.recognizedLines = data.recognized_lines || [];
+        this.ocrMetrics = {
+          extractionPercentage: Number(data.extraction_percentage || 0),
+          confidence: Number(data.ocr_confidence || 0) * 100
+        };
+        this.godownCatalog = data.available_godown_catalog || [];
+        this.cart = this.extractedItems
+          .filter(i => i.status === 'MATCHED')
+          .map(i => ({
+            item_name: i.godown_item,
+            quantity: this.normalizeQuantity(i.requested_qty),
+            unit_price: i.unit_price,
+            gst_percentage: i.gst_percentage,
+            original_qty: this.normalizeQuantity(i.requested_qty)
+          }));
+        
+        const unresolvedMatchedRows = this.extractedItems
+          .filter(i => i.status === 'UNRESOLVED')
+          .map(i => ({ ...i, rowType: 'parsed-unresolved', showSearch: false, searchText: '' }));
+        const unresolvedUnparsedRows = (this.recognizedLines || [])
+          .filter(line => !line.is_item_candidate)
+          .map((line, idx) => ({
+            rowType: 'not-parsed',
+            rowKey: `not-parsed-${idx}`,
+            extracted_name: line.text,
+            requested_qty: null,
+            status: 'UNRESOLVED',
+            parse_reason: line.parse_reason,
+            groq_reasoning: line.groq_reasoning,
+            groq_error: line.groq_error,
+            showSearch: false,
+            searchText: ''
+          }));
+        this.unresolvedItems = [...unresolvedMatchedRows, ...unresolvedUnparsedRows];
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          this.error = 'OCR scan timed out. Please try again with a clearer image.';
+          return;
+        }
+        this.error = err.message || 'Failed to scan the image.';
+      } finally {
+        if (this.scanGuardId) {
+          clearTimeout(this.scanGuardId);
+          this.scanGuardId = null;
+        }
+        this.loading = false;
+      }
     },
-    applyReplacement(item, idx) {
-      const g = item.selectedReplacement;
+    unresolvedReason(item) {
+      return item.reason || item.parse_reason || item.groq_reasoning || item.groq_error || 'Needs manual review.';
+    },
+    replacementCandidates(item) {
+      const q = (item.searchText || '').trim().toLocaleLowerCase();
+      if (!q) return [];
+      const token = q.replace(/\s+/g, '');
+      return this.godownCatalog
+        .map(stock => {
+          const name = String(stock.item || '').toLocaleLowerCase();
+          const compact = name.replace(/\s+/g, '');
+          let score = 0;
+          if (name.includes(q)) score += 3;
+          if (compact.includes(token)) score += 2;
+          if (name.startsWith(q)) score += 2;
+          if (compact.startsWith(token)) score += 1;
+          return { stock, score };
+        })
+        .filter(row => row.score > 0)
+        .sort((a, b) => b.score - a.score || a.stock.item.localeCompare(b.stock.item))
+        .slice(0, 8)
+        .map(row => row.stock);
+    },
+    applyReplacement(item, idx, g) {
+      if (!g) return;
+      const replacementQty = item.requested_qty && item.requested_qty > 0
+        ? Math.min(item.requested_qty, g.quantity)
+        : 1;
       this.cart.push({
         item_name: g.item,
-        quantity: Math.min(item.requested_qty, g.quantity),
+        quantity: replacementQty,
         unit_price: parseFloat(g.price),
         gst_percentage: parseFloat(g.gst_percentage),
-        original_qty: item.requested_qty
+        original_qty: replacementQty
       });
       this.unresolvedItems.splice(idx, 1);
       if (this.unresolvedItems.length === 0) this.step = 3;
@@ -320,6 +552,7 @@ export default {
       this.error = null;
     },
     onQuantityChange(row) {
+      row.quantity = this.normalizeQuantity(row.quantity);
       this.editLogs.push({
         edit_stage: 'PRE_BILLING',
         item_name: row.item_name,
@@ -329,7 +562,8 @@ export default {
       row.original_qty = row.quantity;
     },
     calculateLineTotal(row) {
-      return (row.quantity * row.unit_price * (1 + row.gst_percentage / 100)).toFixed(2);
+      const qty = this.normalizeQuantity(row.quantity);
+      return (qty * row.unit_price * (1 + row.gst_percentage / 100)).toFixed(2);
     },
     removeFromCart(idx) { this.cart.splice(idx, 1); },
     async finalizeInvoice() {
@@ -340,10 +574,15 @@ export default {
 
       this.loading = true;
       this.error = null;
+      const normalizedItems = this.cart.map(row => ({
+        ...row,
+        quantity: this.normalizeQuantity(row.quantity)
+      }));
+      this.cart = normalizedItems;
       const payload = {
         customer_id: this.verifiedCustomer.id,
         delivery_address: this.selectedAddress,
-        items: this.cart,
+        items: normalizedItems,
         edit_logs: this.editLogs
       };
 
@@ -379,6 +618,8 @@ export default {
 .grid-form input, .grid-form textarea { padding: 10px; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #fff; }
 .form-row { display: flex; gap: 12px; margin-top: 10px; }
 .form-row input { flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: #1e293b; color: #fff; }
+.profile-editor { margin-top: 16px; padding: 14px; border: 1px solid rgba(59,130,246,0.35); border-radius: 10px; background: rgba(37,99,235,0.08); }
+.profile-editor-actions { display: flex; gap: 10px; margin-top: 10px; }
 .catalog-search { margin: 18px 0; max-width: 560px; }
 .catalog-search label { display: block; margin-bottom: 8px; }
 .catalog-search > input { width: 100%; padding: 12px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); background: #1e293b; color: #fff; }
@@ -396,9 +637,22 @@ export default {
 .resolution-card { background: #1e293b; padding: 12px; border-radius: 8px; margin-top: 10px; }
 .resolution-actions { display: flex; gap: 10px; margin-top: 10px; }
 .resolution-actions select { flex: 1; background: #0f172a; color: #fff; padding: 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); }
+.replacement-search { margin-top: 10px; }
+.replacement-search-input { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); background: #0f172a; color: #fff; }
+.replacement-result { width: 100%; border: none; text-align: left; background: transparent; color: inherit; cursor: pointer; }
+.no-result-text { color: #cbd5e1; font-size: 0.85rem; margin-top: 8px; }
 .styled-table { width: 100%; border-collapse: collapse; margin-top: 20px; }
 .styled-table th, .styled-table td { padding: 12px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: left; }
 .styled-table input { width: 70px; padding: 6px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; }
+.matching-help, .matching-score-note { color: #94a3b8; font-size: 0.85rem; margin-top: 8px; }
+.matching-details { min-width: 220px; }
+.matching-details summary { cursor: pointer; color: #93c5fd; }
+.matching-details p, .matching-details ul { margin-top: 8px; }
+.matching-details ul { padding-left: 20px; }
+.matching-details li { margin-top: 4px; }
+.matching-steps { margin: 12px 0 0; padding-left: 22px; }
+.matching-steps > li { margin-top: 10px; }
+.matching-steps pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #0f172a; padding: 10px; border-radius: 6px; font-size: 0.75rem; margin-top: 6px; }
 .total-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .next-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .badge { background: #3b82f6; padding: 4px 8px; border-radius: 4px; font-size: 0.85rem; }

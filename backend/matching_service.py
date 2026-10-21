@@ -29,6 +29,15 @@ class LLMMatch(BaseModel):
     suggested_candidate_ids: List[str] = Field(default_factory=list, max_length=3)
 
 
+class LLMParseExplanation(BaseModel):
+    line_index: int = Field(ge=0)
+    reasoning: str = Field(min_length=1, max_length=1000)
+
+
+class LLMParseExplanationBatch(BaseModel):
+    explanations: List[LLMParseExplanation]
+
+
 class MatchResult(BaseModel):
     status: str
     extracted_name: str
@@ -42,6 +51,7 @@ class MatchResult(BaseModel):
     match_source: str = "unknown"
     reason: Optional[str] = None
     candidates: List[CandidateItem] = Field(default_factory=list, max_length=15)
+    matching_trace: List[Dict[str, Any]] = Field(default_factory=list)
     bounding_box: Optional[Any] = None
     crop: Optional[Any] = None
 
@@ -49,8 +59,22 @@ class MatchResult(BaseModel):
 @dataclass
 class GroqClient:
     api_key: str
-    model: str = "llama-3.1-8b-instant"
+    model: str = "qwen/qwen3.8-27b"
     timeout: float = 20.0
+
+    def _request_json(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        request = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "groq-python/0.9.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
 
     def match(self, raw_name: str, requested_qty: int, surrounding_items: Iterable[str], candidates: List[CandidateItem]) -> LLMMatch:
         if not self.api_key:
@@ -67,48 +91,81 @@ class GroqClient:
                 "Correct common OCR issues such as spacing, character swaps, and number/letter confusion. "
                 "Interpret the OCR text by meaning, not only by exact spelling: short labels, abbreviations, "
                 "singular/plural forms, common synonyms, partial names, and product-family words may refer "
-                "to a fuller catalog name. Do not treat a meaningful partial or alternate product name as "
-                "unrelated merely because the catalog uses a different spelling or a more specific name. "
-                "Each catalog item's similarity is its fuzzy text score against the OCR text. Use it to rank "
-                "plausible candidates, but prefer a stronger meaning or intent match over a higher spelling score. "
-                "Use the surrounding extracted items on the slip for context, but only choose an id that exists in the inventory catalog. "
-                "If the OCR text is a likely misread of a product name in the catalog, choose that catalog item even when the raw text is not exact. "
-                "Return confidence from 0 to 1. If no catalog item is a reasonable match, use null and confidence 0."
+                "to a fuller catalog name. Use the surrounding extracted items on the slip for stationery-shop context. "
+                "Only choose a matched_candidate_id that exists in the inventory catalog. "
+                "If no catalog item is a reasonable match, return matched_candidate_id as null and confidence 0."
             ),
         }
-        body = json.dumps({
+        body = {
             "model": self.model,
             "temperature": 0,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": "You match OCR item names to the supplied live inventory catalog. Return JSON with matched_candidate_id, confidence, reasoning, suggested_candidate_ids."},
+                {"role": "system", "content": "You match OCR item names to a stationery inventory catalog. Return JSON with matched_candidate_id, confidence, reasoning, suggested_candidate_ids."},
                 {"role": "user", "content": json.dumps(prompt)},
             ],
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=body,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "groq-python/0.9.0",
-            },
-            method="POST",
-        )
+        }
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            payload = self._request_json(body)
             content = payload["choices"][0]["message"]["content"]
             return LLMMatch.model_validate_json(content)
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="replace").strip()
+            if len(error_body) > 1000:
+                error_body = error_body[:1000] + "..."
+            detail = f"Groq API returned HTTP {exc.code} for model '{self.model}'"
+            if error_body:
+                detail = f"{detail}: {error_body}"
+            raise RuntimeError(detail) from exc
         except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError, ValidationError) as exc:
             raise RuntimeError(f"Groq matching failed: {exc}") from exc
+
+    def explain_unparsed_lines(self, lines: List[Dict[str, Any]]) -> Dict[int, str]:
+        if not self.api_key:
+            raise RuntimeError("GROQ_API_KEY is not configured")
+
+        line_indexes = [line["line_index"] for line in lines]
+        prompt = {
+            "unparsed_ocr_lines": lines,
+            "instruction": (
+                "For each OCR line, explain why it was not parsed as an item. "
+                "Use OCR text and parser_reason. Keep concise, one explanation per line_index."
+            ),
+        }
+        body = {
+            "model": self.model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "Return JSON with explanations: [{line_index, reasoning}] for each line index."},
+                {"role": "user", "content": json.dumps(prompt)},
+            ],
+        }
+        try:
+            payload = self._request_json(body)
+            content = payload["choices"][0]["message"]["content"]
+            result = LLMParseExplanationBatch.model_validate_json(content)
+            explanations = {item.line_index: item.reasoning for item in result.explanations}
+            if set(explanations) != set(line_indexes):
+                raise RuntimeError("Groq did not return an explanation for each unparsed OCR line")
+            return explanations
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="replace").strip()
+            if len(error_body) > 1000:
+                error_body = error_body[:1000] + "..."
+            detail = f"Groq API returned HTTP {exc.code} for model '{self.model}'"
+            if error_body:
+                detail = f"{detail}: {error_body}"
+            raise RuntimeError(detail) from exc
+        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError, ValidationError) as exc:
+            raise RuntimeError(f"Groq parse explanation failed: {exc}") from exc
 
 
 class HybridMatcher:
     def __init__(self, llm_client: Optional[GroqClient] = None, confidence_threshold: float = 0.65):
         self.llm_client = llm_client or GroqClient(
             api_key=os.getenv("GROQ_API_KEY", ""),
-            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+            model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
         )
         self.confidence_threshold = confidence_threshold
 
@@ -116,24 +173,114 @@ class HybridMatcher:
     def _normalize_for_match(value: str) -> str:
         return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
 
+    # Digit/symbol lookalikes OCR produces inside words, folded to letters before comparing.
+    _OCR_FOLD = str.maketrans({"0": "o", "1": "l", "5": "s", "6": "b", "8": "b", "|": "l"})
+
+    @classmethod
+    def _fold(cls, value: str) -> str:
+        text = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+        return text.replace("rn", "m").translate(cls._OCR_FOLD)
+
+    @classmethod
+    def _tokens(cls, value: str) -> List[str]:
+        return [cls._fold(tok) for tok in re.findall(r"[A-Za-z0-9/]+", str(value or "")) if cls._fold(tok)]
+     
+    @classmethod
+    def score_candidate(cls, raw_name: str, item_name: str) -> float:
+        """Blend of whole-string, OCR-folded, token-level and prefix/containment similarity (0..1)."""
+        raw_key, item_key = cls._normalize_for_match(raw_name), cls._normalize_for_match(item_name)
+        if not raw_key or not item_key:
+            return 0.0
+        if raw_key == item_key:
+            return 1.0
+        plain = SequenceMatcher(None, raw_key, item_key).ratio()
+        folded = SequenceMatcher(None, cls._fold(raw_name), cls._fold(item_name)).ratio()
+
+        raw_tokens, item_tokens = cls._tokens(raw_name), cls._tokens(item_name)
+        token_score = 0.0
+        if raw_tokens and item_tokens:
+            best = [max(SequenceMatcher(None, r, t).ratio() for t in item_tokens) for r in raw_tokens]
+            covered = [max(SequenceMatcher(None, r, t).ratio() for r in raw_tokens) for t in item_tokens]
+            # Precision (every OCR token explained) and recall (every catalog token present).
+            token_score = (sum(best) / len(best)) * 0.5 + (sum(covered) / len(covered)) * 0.5
+
+        prefix = 0.0
+        shorter, longer = sorted((cls._fold(raw_name), cls._fold(item_name)), key=len)
+        if len(shorter) >= 5 and longer.startswith(shorter):
+            prefix = 0.82 + 0.15 * len(shorter) / len(longer)
+        return round(min(0.99, max(plain, folded, token_score, prefix)), 4)
+
+    def rank_catalog(self, raw_name: str, catalog: List[CandidateItem]) -> List[CandidateItem]:
+        ranked = [c.model_copy(update={"similarity": self.score_candidate(raw_name, c.item)}) for c in catalog]
+        # Prefer in-stock items only to break ties between equally similar names.
+        return sorted(ranked, key=lambda c: (c.similarity, c.quantity > 0), reverse=True)
+
+    @staticmethod
+    def edit_distance(a: str, b: str) -> int:
+        """Damerau-Levenshtein (optimal string alignment): a swapped pair of letters counts as one edit."""
+        prev2, prev = None, list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            cur = [i]
+            for j, cb in enumerate(b, 1):
+                cost = 0 if ca == cb else 1
+                best = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                if prev2 is not None and i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                    best = min(best, prev2[j - 2] + 1)
+                cur.append(best)
+            prev2, prev = prev, cur
+        return prev[-1]
+
+    @staticmethod
+    def _allowed_edits(length: int) -> int:
+        # One slip is tolerated in a 5+ letter name, then roughly one more per 5 letters.
+        return 0 if length < 5 else 1 + (length - 5) // 5
+
+    def _edit_distance_match(self, raw_name: str, catalog: List[CandidateItem]) -> Optional[CandidateItem]:
+        raw_key = self._normalize_for_match(raw_name)
+        scored = sorted(
+            (
+                (min(self.edit_distance(raw_key, self._normalize_for_match(c.item)),
+                     self.edit_distance(self._fold(raw_name), self._fold(c.item))), c)
+                for c in catalog
+            ),
+            key=lambda pair: pair[0],
+        )
+        if not scored:
+            return None
+        best_dist, best = scored[0]
+        if best_dist > self._allowed_edits(len(self._normalize_for_match(best.item))):
+            return None
+        # A tie between two different items is ambiguous: leave it for the LLM / a human.
+        if len(scored) > 1 and scored[1][0] <= best_dist:
+            return None
+        return best
+
+    def local_match(self, raw_name: str, catalog: List[CandidateItem]) -> Optional[CandidateItem]:
+        """Accept a catalog item without the LLM only when it is clearly the best and unambiguous."""
+        ranked = self.rank_catalog(raw_name, catalog)
+        if not ranked:
+            return None
+        top = ranked[0]
+        runner_up = ranked[1].similarity if len(ranked) > 1 else 0.0
+        if top.similarity >= 0.999 or (top.similarity >= 0.86 and top.similarity - runner_up >= 0.07):
+            return top
+        close = self._edit_distance_match(raw_name, catalog)
+        if close:
+            return close.model_copy(update={"similarity": max(close.similarity, 0.86)})
+        return None
+
     @classmethod
     def _fuzzy_similarity(cls, raw_name: str, item_name: str) -> float:
-        raw_key = cls._normalize_for_match(raw_name)
-        candidate_key = cls._normalize_for_match(item_name)
-
-        if not raw_key or not candidate_key:
-            return 0.0
-        if raw_key == candidate_key:
-            return 1.0
-
-        base_score = SequenceMatcher(None, raw_key, candidate_key).ratio()
-        return round(max(0.0, min(1.0, base_score)), 4)
+        return cls.score_candidate(raw_name, item_name)
 
     @staticmethod
     def _candidate(row: Dict[str, Any]) -> CandidateItem:
         return CandidateItem(
-            id=str(row["id"]), item=str(row["item"]), quantity=int(row.get("quantity", 0)),  
-            price=row["price"], gst_percentage=row["gst_percentage"],
+            id=str(row["id"]),
+            item=str(row["item"]),
+            quantity=int(row.get("quantity", 0)),
+            price=row["price"],
+            gst_percentage=row["gst_percentage"],
             similarity=float(row.get("similarity", 0) or 0),
         )
 
@@ -161,7 +308,6 @@ class HybridMatcher:
                 (raw_name, f"%{raw_name}%", f"%{raw_name}%", raw_name, 0.15, limit),
             )
         except Exception:
-            # Keep exact and substring matching available when pg_trgm is not installed.
             db.rollback()
             cursor = db.cursor()
             cursor.execute(
@@ -174,18 +320,15 @@ class HybridMatcher:
 
         candidates = [self._candidate(row) for row in cursor.fetchall()]
         for candidate in candidates:
-            candidate.similarity = max(
-                float(candidate.similarity),
-                self._fuzzy_similarity(raw_name, candidate.item),
-            )
+            candidate.similarity = max(float(candidate.similarity), self._fuzzy_similarity(raw_name, candidate.item))
         return sorted(candidates, key=lambda item: item.similarity, reverse=True)[:limit]
 
-    def retrieve_catalog(self, db) -> List[CandidateItem]:
+    def retrieve_catalog(self, db, include_out_of_stock: bool = True) -> List[CandidateItem]:
         cursor = db.cursor()
         cursor.execute(
-            """SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
+            f"""SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
                FROM godown_stock
-               WHERE quantity > 0
+               {"" if include_out_of_stock else "WHERE quantity > 0"}
                ORDER BY item ASC"""
         )
         return [self._candidate(row) for row in cursor.fetchall()]
@@ -194,15 +337,13 @@ class HybridMatcher:
         cursor = db.cursor()
         try:
             cursor.execute(
-                      """SELECT s.id, s.item, s.quantity, s.price, s.gst_percentage, 1.0 AS similarity
-                         FROM ocr_mapping_overrides o JOIN godown_stock s ON s.item = o.matched_stock_item
-                         WHERE LOWER(TRIM(o.ocr_raw_text)) = LOWER(TRIM(%s))
-                         LIMIT 1""",
+                """SELECT s.id, s.item, s.quantity, s.price, s.gst_percentage, 1.0 AS similarity
+                   FROM ocr_mapping_overrides o JOIN godown_stock s ON s.item = o.matched_stock_item
+                   WHERE LOWER(TRIM(o.ocr_raw_text)) = LOWER(TRIM(%s))
+                   LIMIT 1""",
                 (raw_name,),
             )
         except Exception as exc:
-            # The override table is an optional optimization. A missing migration
-            # must not prevent normal catalog matching from running.
             error_text = str(exc)
             if "ocr_mapping_overrides" not in error_text and "matched_stock_item" not in error_text:
                 raise
@@ -211,50 +352,175 @@ class HybridMatcher:
         row = cursor.fetchone()
         return self._candidate(row) if row else None
 
-    def match_item(self, db, raw_name: str, requested_qty: int, surrounding_items: Iterable[str],
-                   bounding_box: Any = None, crop: Any = None) -> MatchResult:
-        base = {"extracted_name": raw_name, "requested_qty": requested_qty,
-                "bounding_box": bounding_box, "crop": crop}
+    def match_item(
+        self,
+        db,
+        raw_name: str,
+        requested_qty: int,
+        surrounding_items: Iterable[str],
+        bounding_box: Any = None,
+        crop: Any = None,
+    ) -> MatchResult:
+        surrounding_items = list(surrounding_items)
+        base = {
+            "extracted_name": raw_name,
+            "requested_qty": requested_qty,
+            "bounding_box": bounding_box,
+            "crop": crop,
+        }
+        trace = [{
+            "stage": "OCR input",
+            "status": "complete",
+            "detail": "Received extracted text and quantity.",
+            "data": {"extracted_name": raw_name, "requested_quantity": requested_qty},
+        }]
+
         try:
             override = self.find_override(db, raw_name)
-            candidates = [override] if override else self.retrieve_candidates(db, raw_name)
-            if override:
-                return self._resolved(base, override, 1.0, "Resolved by approved OCR mapping override.", "override")
-            catalog = self.retrieve_catalog(db)
-            if not catalog:
-                return MatchResult(status="UNRESOLVED", reason="No catalog candidates found.", **base)
-            if candidates and candidates[0].similarity >= 1.0:
-                return self._resolved(base, candidates[0], 1.0, "Resolved by exact catalog name.", "database", candidates)
+            trace.append({
+                "stage": "Approved OCR override",
+                "status": "match" if override else "no match",
+                "detail": "Checked approved OCR-to-stock mappings.",
+                "data": {"item_id": override.id, "item": override.item} if override else None,
+            })
 
-            fuzzy_ranked = sorted(catalog, key=lambda candidate: self._fuzzy_similarity(raw_name, candidate.item), reverse=True)
-            for candidate in fuzzy_ranked:
-                candidate.similarity = self._fuzzy_similarity(raw_name, candidate.item)
-            llm = self.llm_client.match(raw_name, requested_qty, surrounding_items, fuzzy_ranked)
-            print(f"Groq matching completed: '{raw_name}' -> {llm.matched_candidate_id} (confidence={llm.confidence:.2f})")
+            candidates = [override] if override else self.retrieve_candidates(db, raw_name)
+            trace.append({
+                "stage": "Database candidate lookup",
+                "status": "complete",
+                "detail": f"Retrieved {len(candidates)} initial candidate(s).",
+                "data": [{"id": c.id, "item": c.item, "similarity": c.similarity} for c in candidates],
+            })
+            if override:
+                return self._resolved(base, override, 1.0, "Resolved by approved OCR mapping override.", "override", trace=trace)
+
+            catalog = self.retrieve_catalog(db)
+            trace.append({
+                "stage": "Available godown catalog",
+                "status": "complete",
+                "detail": f"Loaded {len(catalog)} godown item(s) ({sum(1 for c in catalog if c.quantity > 0)} in stock).",
+            })
+            if not catalog:
+                return MatchResult(status="UNRESOLVED", reason="No catalog candidates found.", matching_trace=trace, **base)
+            if candidates and candidates[0].similarity >= 1.0:
+                return self._resolved(base, candidates[0], 1.0, "Resolved by exact catalog name.", "database", candidates, trace)
+
+            fuzzy_ranked = self.rank_catalog(raw_name, catalog)
+            trace.append({
+                "stage": "Fuzzy text ranking",
+                "status": "complete",
+                "detail": "Ranked catalog items by OCR-aware text similarity.",
+                "data": [{"id": c.id, "item": c.item, "similarity": c.similarity} for c in fuzzy_ranked[:10]],
+            })
+            local = self.local_match(raw_name, catalog)
+            if local:
+                trace.append({
+                    "stage": "Local fuzzy decision",
+                    "status": "accepted",
+                    "detail": "Best catalog item is clearly ahead of the runner-up; LLM not needed.",
+                })
+                return self._resolved(
+                    base, local, local.similarity, f"Resolved by fuzzy match (similarity {local.similarity:.2f}).",
+                    "fuzzy", fuzzy_ranked[:5], trace,
+                )
+
+            # Keep the LLM prompt small: top fuzzy candidates, in-stock and out-of-stock alike.
+            llm_candidates = fuzzy_ranked[:25]
+            llm_payload = [candidate.model_dump(mode="json") for candidate in llm_candidates]
+            trace.append({
+                "stage": "LLM request",
+                "status": "sending",
+                "detail": f"Sent OCR text and {len(llm_payload)} catalog candidates to Groq.",
+                "data": {
+                    "provider": "Groq",
+                    "model": self.llm_client.model,
+                    "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+                    "extracted_name": raw_name,
+                    "requested_quantity": requested_qty,
+                    "surrounding_items": surrounding_items,
+                    "inventory_catalog": llm_payload,
+                },
+            })
+            llm = self.llm_client.match(raw_name, requested_qty, surrounding_items, llm_candidates)
+            trace[-1]["status"] = "success"
+            trace.append({
+                "stage": "LLM response",
+                "status": "received",
+                "detail": "Parsed Groq JSON response.",
+                "data": {
+                    "matched_candidate_id": llm.matched_candidate_id,
+                    "confidence": llm.confidence,
+                    "reasoning": llm.reasoning,
+                    "suggested_candidate_ids": llm.suggested_candidate_ids,
+                },
+            })
+
             by_id = {candidate.id: candidate for candidate in catalog}
             selected = by_id.get(llm.matched_candidate_id)
             if selected and llm.confidence >= self.confidence_threshold:
-                return self._resolved(base, selected, llm.confidence, llm.reasoning, "groq", fuzzy_ranked[:5])
+                trace.append({
+                    "stage": "Match validation",
+                    "status": "accepted",
+                    "detail": f"Candidate exists and confidence meets threshold {self.confidence_threshold:.2f}.",
+                })
+                return self._resolved(base, selected, llm.confidence, llm.reasoning, "groq", fuzzy_ranked[:5], trace)
 
             suggested = [by_id[item_id] for item_id in llm.suggested_candidate_ids if item_id in by_id]
             if not suggested:
                 suggested = fuzzy_ranked[:3]
-            return MatchResult(status="UNRESOLVED", confidence=llm.confidence,
-                               match_source="groq", reason=llm.reasoning, candidates=suggested, **base)
+            trace.append({
+                "stage": "Match validation",
+                "status": "rejected",
+                "detail": f"Candidate missing from catalog or confidence below threshold {self.confidence_threshold:.2f}.",
+            })
+            return MatchResult(
+                status="UNRESOLVED",
+                confidence=llm.confidence,
+                match_source="groq",
+                reason=llm.reasoning,
+                candidates=suggested,
+                matching_trace=trace,
+                **base,
+            )
         except Exception as exc:
             try:
                 db.rollback()
             except Exception:
                 pass
-            return MatchResult(status="UNRESOLVED", reason=f"Automated matching unavailable: {exc}",
-                               match_source="error",
-                               candidates=(candidates if "candidates" in locals() else []), **base)
+            if trace and trace[-1].get("stage") == "LLM request":
+                trace[-1]["status"] = "failed"
+                trace[-1]["detail"] = "Groq request did not return a valid result."
+            trace.append({"stage": "Matching error", "status": "failed", "detail": str(exc)})
+            return MatchResult(
+                status="UNRESOLVED",
+                reason=f"Automated matching unavailable: {exc}",
+                match_source="error",
+                candidates=(fuzzy_ranked[:3] if "fuzzy_ranked" in locals() else candidates if "candidates" in locals() else []),
+                matching_trace=trace,
+                **base,
+            )
 
     @staticmethod
-    def _resolved(base, candidate: CandidateItem, confidence: float, reason: str, match_source: str,
-                  candidates: Optional[List[CandidateItem]] = None) -> MatchResult:
-        return MatchResult(status="MATCHED", godown_item_id=candidate.id, godown_item=candidate.item,
-                           available_qty=candidate.quantity, unit_price=float(candidate.price),
-                           gst_percentage=float(candidate.gst_percentage), confidence=confidence,
-                           match_source=match_source,
-                           reason=reason, candidates=(candidates or [candidate])[:15], **base)   
+    def _resolved(
+        base: Dict[str, Any],
+        candidate: CandidateItem,
+        confidence: float,
+        reason: str,
+        match_source: str,
+        candidates: Optional[List[CandidateItem]] = None,
+        trace: Optional[List[Dict[str, Any]]] = None,
+    ) -> MatchResult:
+        return MatchResult(
+            status="MATCHED",
+            godown_item_id=candidate.id,
+            godown_item=candidate.item,
+            available_qty=candidate.quantity,
+            unit_price=float(candidate.price),
+            gst_percentage=float(candidate.gst_percentage),
+            confidence=confidence,
+            match_source=match_source,
+            reason=reason,
+            candidates=(candidates or [candidate])[:15],
+            matching_trace=trace or [],
+            **base,
+        )

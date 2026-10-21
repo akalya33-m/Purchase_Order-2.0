@@ -2,6 +2,7 @@ import os
 import re
 from pathlib import Path
 import cv2
+import numpy as np
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import date
@@ -184,32 +185,75 @@ class InvoiceOCREngine:
         )
         self.extraction_percentage = 0.0
         self.confidence = 0.0
+        self.recognized_lines = []
         # Matches: "Item Name - 2", "Item Name: 5", "Item Name 10"
         self.item_pattern = re.compile(r"([A-Za-z0-9\s]+?)\s*[-→:=]?\s*(\d+)$")
 
-    def extract_items_from_image(self, image_path: str):
-        """Scans image using standard PaddleOCR API and extracts item-quantity pairs."""
-        if not os.path.exists(image_path):
-            raise FileNotFoundError(f"Image not found at {image_path}")
+    # Standalone quantity token: digits, optional leading x/-/: and common digit lookalikes (O, l, I).
+    _QTY_TOKEN = re.compile(r"[-:xX×]*[0-9OolI]{1,4}")
+    _TRAILING_QTY = re.compile(r"^(.*\S)\s*[-:=xX×]?\s*([0-9OolI]{1,3})$")
+    _DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1"})
 
-        # Correct PaddleOCR inference call
-        results = self.ocr.ocr(image_path, cls=True)
+    @classmethod
+    def _digits(cls, text: str) -> str:
+        stripped = re.sub(r"[^0-9OolI]", "", text)
+        # Pure-letter tokens such as "Il" or "lo" are words, not quantities.
+        if not re.search(r"\d", stripped) and len(stripped) > 1:
+            return ""
+        return stripped.translate(cls._DIGIT_FIX)
+
+    def _generate_ocr_variants(self, image_path: str):
+        image = cv2.imread(image_path)
+        if image is None:
+            return [("original", image_path, 1.0)]
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+        # Small photos lose strokes in detection; upscale and flatten uneven lighting.
+        scale = 1.0
+        if gray.shape[1] < 1400:
+            scale = min(4.0, 1400.0 / gray.shape[1])
+            gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        background = cv2.medianBlur(cv2.dilate(gray, np.ones((15, 15), np.uint8)), 21)
+        flattened = cv2.normalize(
+            255 - cv2.absdiff(gray, background), None, 0, 255, cv2.NORM_MINMAX
+        )
+        flattened_bgr = cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR)
+        upscaled_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+        denoised = cv2.bilateralFilter(gray, 9, 75, 75)
+        adaptive = cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
+        )
+
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        contrast = clahe.apply(gray)
+        sharpen = cv2.addWeighted(contrast, 1.5, cv2.GaussianBlur(contrast, (0, 0), 2), -0.5, 0)
+        _, otsu = cv2.threshold(sharpen, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+        return [
+            ("original", image_path, 1.0),
+            ("upscaled", upscaled_bgr, scale),
+            ("flattened-lighting", flattened_bgr, scale),
+            ("adaptive-threshold", adaptive, scale),
+            ("otsu-sharpen", otsu, scale),
+        ]
+
+    @staticmethod
+    def _line_text_confidence(line):
+        return round(sum(item["score"] for item in line) / len(line), 4) if line else 0.0
+
+    def _extract_from_results(self, results):
         extracted_boxes = []
-
         if not results or not results[0]:
-            self.extraction_percentage = 0.0
-            self.confidence = 0.0
-            return []
+            return [], 0.0, 0.0, []
 
         for line in results[0]:
             box, (text, score) = line
-            # box points: [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
             ys = [p[1] for p in box]
             xs = [p[0] for p in box]
-            
             y_min, y_max = min(ys), max(ys)
             x_min, x_max = min(xs), max(xs)
-
             extracted_boxes.append({
                 "text": text.strip(),
                 "score": float(score),
@@ -219,63 +263,161 @@ class InvoiceOCREngine:
                 "x2": x_max,
             })
 
-        # Sort top-to-bottom
         extracted_boxes.sort(key=lambda x: x["y_center"])
-
-        # Dynamic Line Grouping
         grouped_lines = []
         current_line = []
-
         for item in extracted_boxes:
             if not current_line:
                 current_line.append(item)
+                continue
+            avg_h = sum(i["height"] for i in current_line) / len(current_line)
+            y_tolerance = max(12.0, avg_h * 0.6)
+            if abs(item["y_center"] - current_line[0]["y_center"]) < y_tolerance:
+                current_line.append(item)
             else:
-                avg_h = sum(i["height"] for i in current_line) / len(current_line)
-                y_tolerance = max(12.0, avg_h * 0.6)
-
-                if abs(item["y_center"] - current_line[0]["y_center"]) < y_tolerance:
-                    current_line.append(item)
-                else:
-                    current_line.sort(key=lambda i: i["x1"])
-                    grouped_lines.append(current_line)
-                    current_line = [item]
+                current_line.sort(key=lambda i: i["x1"])
+                grouped_lines.append(current_line)
+                current_line = [item]
 
         if current_line:
             current_line.sort(key=lambda i: i["x1"])
             grouped_lines.append(current_line)
 
-        self.confidence = round(
-            sum(item["score"] for item in extracted_boxes) / len(extracted_boxes),
-            4,
+        confidence = round(
+            sum(item["score"] for item in extracted_boxes) / len(extracted_boxes), 4
         ) if extracted_boxes else 0.0
 
-        # Regex Extraction
         extracted_pairs = []
+        recognized_lines = []
+        summary_labels = {"id", "total", "subtotal", "gst"}
         for line in grouped_lines:
-            full_line = " ".join([i["text"] for i in line])
-            match = self.item_pattern.search(full_line)
-            
-            if match:
-                item_name = match.group(1).strip()
-                quantity = int(match.group(2).strip())
-                
-                if item_name.lower() not in ["id", "total", "subtotal", "gst"]:
-                    extracted_pairs.append({
-                        "item_name": item_name,
-                        "quantity": quantity,
-                        "bounding_box": [
-                            min(i["x1"] for i in line),
-                            min(i["y_center"] - i["height"] / 2 for i in line),
-                            max(i["x2"] for i in line),
-                            max(i["y_center"] + i["height"] / 2 for i in line),
-                        ],
-                    })
+            item_texts = [item["text"] for item in line]
+            full_line = " ".join(item_texts).strip()
+            item_name = ""
+            quantity = None
 
-        self.extraction_percentage = round(
-            (len(extracted_pairs) / len(grouped_lines)) * 100,
-            2,
+            quantity_index = next(
+                (
+                    index
+                    for index in range(len(item_texts) - 1, -1, -1)
+                    if self._QTY_TOKEN.fullmatch(item_texts[index].strip())
+                ),
+                None,
+            )
+            if quantity_index is not None:
+                quantity_text = self._digits(item_texts[quantity_index])
+                if quantity_text:
+                    quantity = int(quantity_text)
+                    item_name = re.sub(r"\s+[xX�]$", "", " ".join(item_texts[:quantity_index]).strip(" -:="))
+            else:
+                match = self.item_pattern.search(full_line)
+                if match:
+                    item_name = match.group(1).strip()
+                    quantity = int(match.group(2).strip())
+                else:
+                    match = self._TRAILING_QTY.search(full_line)
+                    if match and self._digits(match.group(2)):
+                        item_name = re.sub(r"\s+[xX�]$", "", match.group(1).strip(" -:="))
+                        quantity = int(self._digits(match.group(2)))
+
+            item_name = re.sub(r"\s+[xX\u00d7]$", "", item_name).strip(" -:=")
+            normalized_line = re.sub(r"[^a-z0-9]", "", full_line.lower())
+            normalized_name = re.sub(r"[^a-z0-9]", "", item_name.lower())
+            is_summary_line = normalized_name in summary_labels or normalized_line in summary_labels
+            is_item_candidate = bool(item_name and quantity is not None and quantity > 0 and not is_summary_line)
+
+            if is_item_candidate:
+                parse_reason = None
+            elif is_summary_line:
+                parse_reason = "The recognized text is a summary or header label, not an order item."
+            elif quantity is None:
+                parse_reason = "No quantity was recognized at the end of this OCR line."
+            elif not item_name:
+                parse_reason = "No item name was recognized before the quantity."
+            else:
+                parse_reason = "The OCR text did not satisfy item parsing rules."
+
+            recognized_lines.append({
+                "text": full_line,
+                "confidence": self._line_text_confidence(line),
+                "is_item_candidate": is_item_candidate,
+                "parse_reason": parse_reason,
+            })
+
+            if is_item_candidate:
+                extracted_pairs.append({
+                    "item_name": item_name,
+                    "quantity": quantity,
+                    "bounding_box": [
+                        min(i["x1"] for i in line),
+                        min(i["y_center"] - i["height"] / 2 for i in line),
+                        max(i["x2"] for i in line),
+                        max(i["y_center"] + i["height"] / 2 for i in line),
+                    ],
+                })
+
+        extraction_percentage = round(
+            (len(extracted_pairs) / len(grouped_lines)) * 100, 2
         ) if grouped_lines else 0.0
-        return extracted_pairs
+        return extracted_pairs, confidence, extraction_percentage, recognized_lines
+
+    def extract_items_from_image(self, image_path: str):
+        """Scan an image with multiple OCR variants and extract the best item list."""
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Image not found at {image_path}")
+
+        best_result = ([], 0.0, 0.0, [])
+        best_quality = (-1, -1.0, -1.0)
+        all_pairs = []
+        for _, variant, scale in self._generate_ocr_variants(image_path):
+            results = self.ocr.ocr(variant, cls=True)
+            extracted_pairs, confidence, extraction_percentage, recognized_lines = self._extract_from_results(results)
+            if scale != 1.0:
+                for pair in extracted_pairs:
+                    pair["bounding_box"] = [coord / scale for coord in pair["bounding_box"]]
+            all_pairs.append((confidence, extracted_pairs))
+            quality = (len(extracted_pairs), extraction_percentage, confidence)
+            if quality > best_quality:
+                best_result = (extracted_pairs, confidence, extraction_percentage, recognized_lines)
+                best_quality = quality
+
+        merged = self._merge_variant_pairs(best_result[0], all_pairs)
+        self.confidence = best_result[1]
+        self.extraction_percentage = best_result[2]
+        self.recognized_lines = best_result[3]
+        return merged
+
+    @staticmethod
+    def _merge_variant_pairs(best_pairs, all_pairs):
+        """Recover rows the best variant missed, but only when at least two variants agree on name and quantity."""
+        from difflib import SequenceMatcher
+
+        def key(name):
+            return re.sub(r"[^a-z0-9]", "", name.lower())
+
+        merged = list(best_pairs)
+        votes = []
+        for _, pairs in all_pairs:
+            for pair in pairs:
+                for vote in votes:
+                    if vote["quantity"] == pair["quantity"] and SequenceMatcher(
+                        None, key(vote["item_name"]), key(pair["item_name"])
+                    ).ratio() >= 0.9:
+                        vote["count"] += 1
+                        break
+                else:
+                    votes.append({**pair, "count": 1})
+        for vote in votes:
+            if vote["count"] < 2:
+                continue
+            already = any(
+                SequenceMatcher(None, key(vote["item_name"]), key(p["item_name"])).ratio() >= 0.8
+                for p in merged
+            )
+            if not already:
+                merged.append({k: v for k, v in vote.items() if k != "count"})
+        merged.sort(key=lambda p: p["bounding_box"][1])
+        return merged
 
 # ==========================================
 # 3. Execution Main Pipeline
