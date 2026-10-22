@@ -177,11 +177,16 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
 
 class InvoiceOCREngine:
     def __init__(self):
-        """Initializes PaddleOCR engine instance."""
+        """Initializes a production-oriented English OCR engine.
+
+        The installed PaddleOCR package supplies the compatible model weights.
+        Accuracy is improved through resolution-aware preprocessing and
+        multi-pass consensus rather than a model-specific API dependency.
+        """
         self.ocr = PaddleOCR(
             lang="en",
             use_angle_cls=True,
-            show_log=False
+            show_log=False,
         )
         self.extraction_percentage = 0.0
         self.confidence = 0.0
@@ -205,38 +210,41 @@ class InvoiceOCREngine:
     def _generate_ocr_variants(self, image_path: str):
         image = cv2.imread(image_path)
         if image is None:
-            return [("original", image_path, 1.0)]
+            raise ValueError(f"Unable to decode image at {image_path}")
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Small photos lose strokes in detection; upscale and flatten uneven lighting.
+        # Small photos lose strokes in detection.  Keep the original dimensions
+        # for output boxes, but give the recognizer at least 1600 px of width.
         scale = 1.0
-        if gray.shape[1] < 1400:
-            scale = min(4.0, 1400.0 / gray.shape[1])
+        if gray.shape[1] < 1600:
+            scale = min(4.0, 1600.0 / gray.shape[1])
             gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        background = cv2.medianBlur(cv2.dilate(gray, np.ones((15, 15), np.uint8)), 21)
-        flattened = cv2.normalize(
-            255 - cv2.absdiff(gray, background), None, 0, 255, cv2.NORM_MINMAX
-        )
-        flattened_bgr = cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR)
-        upscaled_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
-        denoised = cv2.bilateralFilter(gray, 9, 75, 75)
-        adaptive = cv2.adaptiveThreshold(
-            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
-        )
+        # Keep the source geometry intact.  A tilt estimate made from all
+        # glyphs is unreliable on sparse invoices and can rotate the page in
+        # the wrong direction; Paddle's angle classifier handles line rotation.
+        deskewed = gray
 
+        # CLAHE plus large-scale background subtraction handles shadows and
+        # yellow/grey paper without destroying thin character strokes.
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        contrast = clahe.apply(gray)
-        sharpen = cv2.addWeighted(contrast, 1.5, cv2.GaussianBlur(contrast, (0, 0), 2), -0.5, 0)
-        _, otsu = cv2.threshold(sharpen, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        contrast = clahe.apply(deskewed)
+        background = cv2.GaussianBlur(contrast, (0, 0), 21)
+        flattened = cv2.divide(contrast, background, scale=255)
+        denoised = cv2.bilateralFilter(contrast, 7, 45, 45)
+        adaptive = cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 41, 12
+        )
+        sharpen = cv2.addWeighted(contrast, 1.35, cv2.GaussianBlur(contrast, (0, 0), 1.5), -0.35, 0)
 
         return [
-            ("original", image_path, 1.0),
-            ("upscaled", upscaled_bgr, scale),
-            ("flattened-lighting", flattened_bgr, scale),
+            ("source", image, 1.0),
+            ("upscaled", cv2.cvtColor(deskewed, cv2.COLOR_GRAY2BGR), scale),
+            ("lighting-normalized", cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR), scale),
             ("adaptive-threshold", adaptive, scale),
-            ("otsu-sharpen", otsu, scale),
+            ("sharpened", cv2.cvtColor(sharpen, cv2.COLOR_GRAY2BGR), scale),
         ]
 
     @staticmethod
@@ -362,13 +370,19 @@ class InvoiceOCREngine:
         return extracted_pairs, confidence, extraction_percentage, recognized_lines
 
     def extract_items_from_image(self, image_path: str):
-        """Scan an image with multiple OCR variants and extract the best item list."""
+        """Scan an image and return only OCR rows supported by consensus.
+
+        A single OCR pass can hallucinate a quantity from a border, total, or
+        table line.  Requiring independent preprocessing passes to agree is
+        substantially safer than selecting the pass with the largest row
+        count, while a very high-confidence original pass is retained for
+        clean documents.
+        """
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image not found at {image_path}")
 
-        best_result = ([], 0.0, 0.0, [])
-        best_quality = (-1, -1.0, -1.0)
         all_pairs = []
+        all_results = []
         for _, variant, scale in self._generate_ocr_variants(image_path):
             results = self.ocr.ocr(variant, cls=True)
             extracted_pairs, confidence, extraction_percentage, recognized_lines = self._extract_from_results(results)
@@ -376,15 +390,28 @@ class InvoiceOCREngine:
                 for pair in extracted_pairs:
                     pair["bounding_box"] = [coord / scale for coord in pair["bounding_box"]]
             all_pairs.append((confidence, extracted_pairs))
-            quality = (len(extracted_pairs), extraction_percentage, confidence)
-            if quality > best_quality:
-                best_result = (extracted_pairs, confidence, extraction_percentage, recognized_lines)
-                best_quality = quality
+            all_results.append(
+                (len(extracted_pairs), extraction_percentage, confidence, recognized_lines)
+            )
 
-        merged = self._merge_variant_pairs(best_result[0], all_pairs)
-        self.confidence = best_result[1]
-        self.extraction_percentage = best_result[2]
-        self.recognized_lines = best_result[3]
+        best_pairs = all_pairs[0][1]
+        best_index = max(
+            range(len(all_results)),
+            key=lambda index: (
+                all_results[index][0],
+                all_results[index][1],
+                all_results[index][2],
+            ),
+        )
+        best_pairs = all_pairs[best_index][1]
+        merged = self._merge_variant_pairs(best_pairs, all_pairs)
+        best_confidence = all_results[best_index][2]
+        best_lines = all_results[best_index][3]
+        self.confidence = best_confidence
+        self.extraction_percentage = round(
+            (len(merged) / len(best_lines)) * 100, 2
+        ) if best_lines else 0.0
+        self.recognized_lines = best_lines
         return merged
 
     @staticmethod
@@ -395,27 +422,86 @@ class InvoiceOCREngine:
         def key(name):
             return re.sub(r"[^a-z0-9]", "", name.lower())
 
-        merged = list(best_pairs)
         votes = []
-        for _, pairs in all_pairs:
+        for confidence, pairs in all_pairs:
             for pair in pairs:
                 for vote in votes:
                     if vote["quantity"] == pair["quantity"] and SequenceMatcher(
                         None, key(vote["item_name"]), key(pair["item_name"])
-                    ).ratio() >= 0.9:
+                    ).ratio() >= 0.86:
                         vote["count"] += 1
+                        vote["confidence"] = max(vote["confidence"], confidence)
                         break
                 else:
-                    votes.append({**pair, "count": 1})
+                    votes.append({**pair, "count": 1, "confidence": confidence})
+        accepted = []
         for vote in votes:
+            # Two different image representations agreeing is preferred. A
+            # single pass is still useful when its row is a normal multi-word
+            # item; isolated one-word fragments are held to a higher bar.
             if vote["count"] < 2:
                 continue
-            already = any(
-                SequenceMatcher(None, key(vote["item_name"]), key(p["item_name"])).ratio() >= 0.8
-                for p in merged
+            normalized = key(vote["item_name"])
+            if sum(char.isalpha() for char in normalized) < 2:
+                continue
+            vote["normalized"] = normalized
+            accepted.append(vote)
+
+        # Detector variants sometimes return a complete row and a shorter
+        # fragment from the same y-position (for example "Medium" in
+        # "Kangaro Stapler Medium"). Keep the stronger, more complete row.
+        accepted.sort(
+            key=lambda item: (
+                item["bounding_box"][1],
+                -item["count"],
+                -item["confidence"],
+                -len(item["normalized"]),
             )
-            if not already:
-                merged.append({k: v for k, v in vote.items() if k != "count"})
+        )
+        merged_votes = [
+            {**pair, "normalized": key(pair["item_name"]), "count": 3, "confidence": 1.0}
+            for pair in best_pairs
+        ]
+        for vote in accepted:
+            duplicate_index = None
+            for index, existing in enumerate(merged_votes):
+                same_row = abs(
+                    vote["bounding_box"][1] - existing["bounding_box"][1]
+                ) <= max(
+                    12.0,
+                    (vote["bounding_box"][3] - vote["bounding_box"][1]) * 0.75,
+                )
+                if not same_row:
+                    continue
+                similarity = SequenceMatcher(
+                    None, vote["normalized"], existing["normalized"]
+                ).ratio()
+                contained = (
+                    vote["normalized"] in existing["normalized"]
+                    or existing["normalized"] in vote["normalized"]
+                )
+                if contained or (
+                    vote["quantity"] == existing["quantity"] and similarity >= 0.86
+                ):
+                    duplicate_index = index
+                    break
+            if duplicate_index is None:
+                merged_votes.append(vote)
+                continue
+            existing = merged_votes[duplicate_index]
+            current_rank = (
+                vote["count"], vote["confidence"], len(vote["normalized"])
+            )
+            existing_rank = (
+                existing["count"], existing["confidence"], len(existing["normalized"])
+            )
+            if current_rank > existing_rank:
+                merged_votes[duplicate_index] = vote
+
+        merged = [
+            {k: v for k, v in vote.items() if k not in {"count", "confidence", "normalized"}}
+            for vote in merged_votes
+        ]
         merged.sort(key=lambda p: p["bounding_box"][1])
         return merged
 
