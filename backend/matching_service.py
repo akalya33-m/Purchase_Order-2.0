@@ -289,7 +289,7 @@ class HybridMatcher:
         cursor.execute(
             """SELECT id, item, quantity, price, gst_percentage, 1.0 AS similarity
                FROM godown_stock
-               WHERE LOWER(TRIM(item)) = LOWER(TRIM(%s))
+               WHERE LOWER(TRIM(item)) = LOWER(TRIM(%s)) AND price > 0
                LIMIT 1""",
             (raw_name,),
         )
@@ -303,7 +303,7 @@ class HybridMatcher:
                           GREATEST(similarity(item, %s),
                                    CASE WHEN item ILIKE %s THEN 0.75 ELSE 0 END) AS similarity
                    FROM godown_stock
-                   WHERE item ILIKE %s OR similarity(item, %s) >= %s
+                   WHERE (item ILIKE %s OR similarity(item, %s) >= %s) AND price > 0
                    ORDER BY similarity DESC, item ASC LIMIT %s""",
                 (raw_name, f"%{raw_name}%", f"%{raw_name}%", raw_name, 0.15, limit),
             )
@@ -313,7 +313,7 @@ class HybridMatcher:
             cursor.execute(
                 """SELECT id, item, quantity, price, gst_percentage, 0.75 AS similarity
                    FROM godown_stock
-                   WHERE item ILIKE %s
+                   WHERE item ILIKE %s AND price > 0
                    ORDER BY item ASC LIMIT %s""",
                 (f"%{raw_name}%", limit),
             )
@@ -328,7 +328,7 @@ class HybridMatcher:
         cursor.execute(
             f"""SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
                FROM godown_stock
-               {"" if include_out_of_stock else "WHERE quantity > 0"}
+               {"WHERE price > 0" if include_out_of_stock else "WHERE quantity > 0 AND price > 0"}
                ORDER BY item ASC"""
         )
         return [self._candidate(row) for row in cursor.fetchall()]

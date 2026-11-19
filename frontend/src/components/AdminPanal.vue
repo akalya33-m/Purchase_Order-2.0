@@ -33,11 +33,17 @@
       <button :class="{ active: activeTab === 'add' }" @click="activeTab = 'add'">
         ➕ Add New Catalog Item
       </button>
+      <button :class="{ active: activeTab === 'supplier' }" @click="activeTab = 'supplier'">
+        🧾 Supplier Bill Upload
+      </button>
       <button :class="{ active: activeTab === 'customer' }" @click="activeTab = 'customer'">
         👤 Register/Manage Customer
       </button>
       <button :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">
         📋 Audit History Logs
+      </button>
+      <button :class="{ active: activeTab === 'reports' }" @click="openSalesReport">
+        📊 Sales & Customer Report
       </button>
     </div>
 
@@ -52,8 +58,9 @@
             <th>ID</th>
             <th>Item Name</th>
             <th>Stock Qty</th>
-            <th>Price (₹)</th>
+            <th>Selling Price (₹)</th>
             <th>GST %</th>
+            <th>Buying Price (₹)</th>
             <th>Update</th>
             <th>Delete</th>
           </tr>
@@ -61,10 +68,11 @@
         <tbody>
           <tr v-for="s in stock" :key="s.id">
             <td>{{ s.id }}</td>
-            <td><strong>{{ s.item }}</strong></td>
+            <td><strong>{{ s.item }}</strong> <span v-if="Number(s.price) <= 0" class="badge pending">Set price & GST</span></td>
             <td><input type="number" v-model.number="s.quantity" class="inline-input" min="0" /></td>
             <td><input type="number" step="0.01" v-model.number="s.price" class="inline-input" min="0" /></td>
             <td><input type="number" step="0.01" v-model.number="s.gst_percentage" class="inline-input" min="0" />%</td>
+            <td>{{ s.cost_price != null ? s.cost_price : '-' }}</td>
             <td>
               <button class="btn-success" @click="executeStockAction('update', s)">Save Changes</button>
             </td>
@@ -98,6 +106,11 @@
         </div>
       </div>
       <button class="btn-primary" @click="executeStockAction('add')">Add Item to Inventory</button>
+    </div>
+
+    <!-- TAB 2B: SUPPLIER BILL UPLOAD (separate component) -->
+    <div v-if="activeTab === 'supplier'" class="admin-section">
+      <SupplierBillPanel :role="sessionRole" :password="sessionPassword" @stock-updated="loadAdminData" />
     </div>
 
     <!-- TAB 3: REGISTER / COMPLETE CUSTOMER PROFILE -->
@@ -161,13 +174,175 @@
       </table>
     </div>
 
+    <div v-if="activeTab === 'reports'" class="admin-section sales-report">
+      <div class="report-heading">
+        <div>
+          <h4>Sales & Customer Insights</h4>
+          <p class="section-desc">See what customers consider, purchase, remove, and return for.</p>
+        </div>
+        <div class="report-filters">
+          <label>From <input type="date" v-model="reportStartDate" /></label>
+          <label>To <input type="date" v-model="reportEndDate" /></label>
+          <button class="btn-primary" :disabled="reportLoading" @click="loadSalesReport">
+            {{ reportLoading ? 'Loading...' : 'Apply Dates' }}
+          </button>
+        </div>
+      </div>
+
+      <p v-if="reportError" class="report-error" role="alert">{{ reportError }}</p>
+      <OwnerSalesDashboard
+        v-if="appliedReportDates"
+        :key="appliedReportDates.key"
+        :from-date="appliedReportDates.from"
+        :to-date="appliedReportDates.to"
+        :role="sessionRole"
+        :password="sessionPassword"
+      />
+      <details class="additional-insights">
+        <summary>More customer insights</summary>
+      <p v-if="reportLoading && !salesReport" class="report-empty">Loading report data...</p>
+
+      <template v-if="salesReport">
+        <div class="report-kpis">
+          <article class="report-kpi">
+            <span>Gross sales (incl. GST)</span>
+            <strong>₹{{ Number(salesReport.summary.revenue).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
+          </article>
+          <article class="report-kpi">
+            <span>Completed bills</span>
+            <strong>{{ salesReport.summary.order_count }}</strong>
+          </article>
+          <article class="report-kpi">
+            <span>Average bill value</span>
+            <strong>₹{{ Number(salesReport.summary.average_order_value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
+          </article>
+          <article class="report-kpi">
+            <span>GST collected</span>
+            <strong>₹{{ Number(salesReport.summary.gst_collected).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
+          </article>
+        </div>
+
+        <div class="report-grid">
+          <section class="report-card">
+            <h5>Sales over time</h5>
+            <p class="report-help">Daily billed revenue for the selected period.</p>
+            <div v-if="salesReport.daily_sales.length" class="report-bars">
+              <div v-for="row in salesReport.daily_sales" :key="row.date" class="report-bar-row">
+                <span class="report-bar-label">{{ formatReportDate(row.date) }}</span>
+                <div class="report-bar-track"><div class="report-bar sales-bar" :style="{ width: reportBarWidth(row.revenue, maxDailyRevenue) }"></div></div>
+                <strong>₹{{ Number(row.revenue).toLocaleString('en-IN', { maximumFractionDigits: 0 }) }}</strong>
+              </div>
+            </div>
+            <p v-else class="report-empty">No completed bills in this date range.</p>
+          </section>
+
+          <section class="report-card">
+            <h5>Order journey</h5>
+            <p class="report-help">Each bar shows sessions that reached that step.</p>
+            <div v-for="stage in funnelStages" :key="stage.key" class="report-bar-row">
+              <span class="report-bar-label">{{ stage.label }}</span>
+              <div class="report-bar-track"><div class="report-bar" :class="stage.color" :style="{ width: reportBarWidth(salesReport.funnel[stage.key], salesReport.funnel.started) }"></div></div>
+              <strong>{{ salesReport.funnel[stage.key] }}</strong>
+            </div>
+            <p class="report-help">“Not completed” means no bill after 30 minutes without activity; recent sessions are not counted as abandoned yet.</p>
+          </section>
+
+          <section class="report-card">
+            <h5>Searches, requests vs. purchases</h5>
+            <p class="report-help">Search sessions are compared with requested and billed units.</p>
+            <div v-if="salesReport.top_items.length" class="report-bars">
+              <div v-for="item in salesReport.top_items" :key="item.item_name" class="interest-row">
+                <strong class="interest-name">{{ item.item_name }}</strong>
+                <div class="interest-value"><span>Searched {{ item.searched_sessions }} sessions</span><div class="report-bar-track"><div class="report-bar searched-bar" :style="{ width: reportBarWidth(item.searched_sessions, maxItemInterest) }"></div></div></div>
+                <div class="interest-value"><span>Requested {{ item.requested_quantity }}</span><div class="report-bar-track"><div class="report-bar requested-bar" :style="{ width: reportBarWidth(item.requested_quantity, maxItemInterest) }"></div></div></div>
+                <div class="interest-value"><span>Purchased {{ item.purchased_quantity }} · ₹{{ Number(item.sales_value).toLocaleString('en-IN', { maximumFractionDigits: 0 }) }}</span><div class="report-bar-track"><div class="report-bar purchased-bar" :style="{ width: reportBarWidth(item.purchased_quantity, maxItemInterest) }"></div></div></div>
+              </div>
+            </div>
+            <p v-else class="report-empty">No item requests or purchases in this date range.</p>
+            <div class="report-legend"><span><i class="legend-searched"></i> Searched sessions</span><span><i class="legend-requested"></i> Requested units</span><span><i class="legend-purchased"></i> Purchased units</span></div>
+          </section>
+
+          <section class="report-card">
+            <h5>Items often removed or reduced</h5>
+            <p class="report-help">Quantities taken out of carts before billing; use as a signal to investigate.</p>
+            <div v-if="salesReport.removed_items.length" class="report-bars">
+              <div v-for="item in salesReport.removed_items" :key="item.item_name" class="report-bar-row">
+                <span class="report-bar-label">{{ item.item_name }}</span>
+                <div class="report-bar-track"><div class="report-bar removed-bar" :style="{ width: reportBarWidth(item.quantity, maxRemovedQuantity) }"></div></div>
+                <strong>{{ item.quantity }}</strong>
+              </div>
+            </div>
+            <p v-else class="report-empty">No item removals or reductions recorded in this period.</p>
+          </section>
+
+          <section class="report-card">
+            <h5>Requested items not fulfilled</h5>
+            <p class="report-help">Separates stock problems, catalog matching gaps, and requests customers skipped.</p>
+            <div v-if="salesReport.unfulfilled_items.length" class="report-bars">
+              <div v-for="item in salesReport.unfulfilled_items" :key="item.item_name" class="interest-row">
+                <strong class="interest-name">{{ item.item_name }} · {{ item.request_count }} sessions</strong>
+                <div class="interest-value unfulfilled-value"><span>Out of stock</span><div class="report-bar-track"><div class="report-bar unavailable-bar" :style="{ width: reportBarWidth(item.unavailable_count, maxUnfulfilledCount) }"></div></div><b>{{ item.unavailable_count }}</b></div>
+                <div class="interest-value unfulfilled-value"><span>No match</span><div class="report-bar-track"><div class="report-bar unmatched-bar" :style="{ width: reportBarWidth(item.unmatched_count, maxUnfulfilledCount) }"></div></div><b>{{ item.unmatched_count }}</b></div>
+                <div class="interest-value unfulfilled-value"><span>Skipped</span><div class="report-bar-track"><div class="report-bar skipped-bar" :style="{ width: reportBarWidth(item.skipped_count, maxUnfulfilledCount) }"></div></div><b>{{ item.skipped_count }}</b></div>
+              </div>
+            </div>
+            <p v-else class="report-empty">No unavailable, unmatched, or skipped item requests recorded.</p>
+          </section>
+
+          <section class="report-card">
+            <h5>Order method</h5>
+            <p class="report-help">Customer sessions that selected each ordering method.</p>
+            <div v-if="salesReport.channels.length" class="report-bars">
+              <div v-for="channel in salesReport.channels" :key="channel.channel" class="report-bar-row">
+                <span class="report-bar-label">{{ channel.channel === 'ocr' ? 'OCR order' : 'Manual order' }}</span>
+                <div class="report-bar-track"><div class="report-bar channel-bar" :style="{ width: reportBarWidth(channel.sessions, maxChannelSessions) }"></div></div>
+                <strong>{{ channel.sessions }}</strong>
+              </div>
+            </div>
+            <p v-else class="report-empty">No order method activity recorded in this period.</p>
+          </section>
+
+          <section class="report-card">
+            <h5>Repeat customers</h5>
+            <p class="report-help">Customers with more than one bill in this date range.</p>
+            <table v-if="salesReport.repeat_customers.length" class="styled-table repeat-customer-table">
+              <thead><tr><th>Customer</th><th>Bills</th><th>Sales</th></tr></thead>
+              <tbody>
+                <tr v-for="customer in salesReport.repeat_customers" :key="customer.customer_id">
+                  <td>{{ customer.name }}<small>{{ customer.customer_id }}</small></td>
+                  <td>{{ customer.order_count }}</td>
+                  <td>₹{{ Number(customer.total_spent).toLocaleString('en-IN', { maximumFractionDigits: 2 }) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else class="report-empty">No repeat customers in this date range yet.</p>
+          </section>
+        </div>
+      </template>
+      </details>
+    </div>
+
     </template>
   </div>
 </template>
 
 <script>
+import SupplierBillPanel from './SupplierBillPanel.vue'
+import OwnerSalesDashboard from './OwnerSalesDashboard.vue'
+
+function todayDate() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function thisMonthStart() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+}
+
 export default {
   name: 'AdminDashboard',
+  components: { SupplierBillPanel, OwnerSalesDashboard },
   props: { active: { type: Boolean, default: true } },
   watch: {
     // Password is required every time the admin tab is entered; drafts in the forms are kept in memory.
@@ -180,6 +355,20 @@ export default {
       activeTab: 'stock',
       stock: [],
       audit: [],
+      salesReport: null,
+      reportLoading: false,
+      reportError: '',
+      appliedReportDates: null,
+      reportRevision: 0,
+      reportStartDate: thisMonthStart(),
+      reportEndDate: todayDate(),
+      funnelStages: [
+        { key: 'started', label: 'Order started', color: 'sales-bar' },
+        { key: 'added_item', label: 'Added an item', color: 'requested-bar' },
+        { key: 'checkout_started', label: 'Reached billing', color: 'channel-bar' },
+        { key: 'completed', label: 'Bill completed', color: 'purchased-bar' },
+        { key: 'abandoned', label: 'Not completed (30m idle)', color: 'removed-bar' }
+      ],
       newItem: { item: '', quantity: 0, price: 0, gst_percentage: 18.0 },
       custForm: { id: '', name: '', email: '', gst_number: '', address: '', address2: '' },
       accessGranted: false,
@@ -192,6 +381,31 @@ export default {
   },
   mounted() {
     this.accessGranted = false;
+  },
+  computed: {
+    maxDailyRevenue() {
+      return Math.max(0, ...((this.salesReport && this.salesReport.daily_sales) || []).map(row => Number(row.revenue) || 0));
+    },
+    maxItemInterest() {
+      return Math.max(0, ...((this.salesReport && this.salesReport.top_items) || []).flatMap(item => [
+        Number(item.searched_sessions) || 0,
+        Number(item.requested_quantity) || 0,
+        Number(item.purchased_quantity) || 0
+      ]));
+    },
+    maxRemovedQuantity() {
+      return Math.max(0, ...((this.salesReport && this.salesReport.removed_items) || []).map(item => Number(item.quantity) || 0));
+    },
+    maxUnfulfilledCount() {
+      return Math.max(0, ...((this.salesReport && this.salesReport.unfulfilled_items) || []).flatMap(item => [
+        Number(item.unavailable_count) || 0,
+        Number(item.unmatched_count) || 0,
+        Number(item.skipped_count) || 0
+      ]));
+    },
+    maxChannelSessions() {
+      return Math.max(0, ...((this.salesReport && this.salesReport.channels) || []).map(item => Number(item.sessions) || 0));
+    }
   },
   methods: {
     lockAccess() {
@@ -231,6 +445,51 @@ export default {
         if (resA.ok) this.audit = await resA.json();
       } catch (err) {
         console.error("Failed to load admin data:", err);
+      }
+    },
+    openSalesReport() {
+      this.activeTab = 'reports';
+      this.loadSalesReport();
+    },
+    reportBarWidth(value, maximum) {
+      if (!maximum || maximum <= 0) return '0%';
+      return `${Math.max(0, Math.min(100, Number(value || 0) / maximum * 100))}%`;
+    },
+    formatReportDate(value) {
+      return new Date(`${value}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    },
+    async loadSalesReport() {
+      if (!this.reportStartDate || !this.reportEndDate || this.reportStartDate > this.reportEndDate) {
+        this.reportError = 'Choose a valid date range.';
+        return;
+      }
+      this.reportRevision += 1;
+      this.appliedReportDates = {
+        from: this.reportStartDate,
+        to: this.reportEndDate,
+        key: this.reportRevision
+      };
+      this.reportLoading = true;
+      this.reportError = '';
+      this.salesReport = null;
+      try {
+        const params = new URLSearchParams({
+          from_date: this.reportStartDate,
+          to_date: this.reportEndDate
+        });
+        const res = await fetch(`/api/admin/reports/sales?${params.toString()}`, {
+          headers: {
+            'X-Admin-Role': this.sessionRole,
+            'X-Admin-Password': this.sessionPassword
+          }
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Unable to load sales report.');
+        this.salesReport = data;
+      } catch (err) {
+        this.reportError = err.message || 'Unable to load sales report.';
+      } finally {
+        this.reportLoading = false;
       }
     },
     async executeStockAction(actionType, selectedItem = null) {
@@ -315,7 +574,7 @@ export default {
 </script>
 
 <style scoped>
-.tab-bar { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 12px; }
+.tab-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 12px; }
 .tab-bar button { background: transparent; color: #94a3b8; border: 1px solid rgba(255,255,255,0.1); padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; transition: all 0.2s; }
 .tab-bar button.active { background: #2563eb; color: #fff; border-color: #3b82f6; box-shadow: 0 4px 12px rgba(37,99,235,0.2); }
 
@@ -335,6 +594,7 @@ export default {
 .inline-input { width: 90px; padding: 6px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; }
 
 .badge { background: #3b82f6; padding: 4px 8px; border-radius: 4px; font-size: 0.75rem; color: #fff; }
+.badge.pending { background: #d97706; margin-left: 6px; }
 
 .btn-primary { background: #2563eb; color: #fff; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; }
 .btn-success { background: #16a34a; color: #fff; padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
@@ -348,4 +608,58 @@ export default {
 .modal-input { width: 100%; padding: 10px; margin: 16px 0; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; color: #fff; }
 .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
 .error-text { color: #ef4444; font-size: 0.85rem; margin-top: 12px; }
+.report-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; margin-bottom: 20px; }
+.report-heading h4 { font-size: 1.15rem; margin-bottom: 6px; }
+.report-filters { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.report-filters label { display: grid; gap: 5px; color: #cbd5e1; font-size: 0.8rem; }
+.report-filters input { padding: 8px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; color: #fff; }
+.report-filters button:disabled { opacity: 0.65; cursor: wait; }
+.report-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.report-kpi, .report-card { background: rgba(30, 41, 59, 0.72); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; }
+.report-kpi { display: grid; gap: 8px; padding: 16px; }
+.report-kpi span, .report-help { color: #94a3b8; font-size: 0.82rem; }
+.report-kpi strong { font-size: 1.25rem; }
+.report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.report-card { padding: 18px; min-width: 0; }
+.report-card h5 { font-size: 1rem; margin-bottom: 5px; }
+.report-help { margin-bottom: 14px; line-height: 1.5; }
+.report-bars { display: grid; gap: 10px; }
+.report-bar-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(90px, 2fr) auto; align-items: center; gap: 10px; font-size: 0.82rem; }
+.report-bar-label { overflow-wrap: anywhere; color: #cbd5e1; }
+.report-bar-track { height: 10px; overflow: hidden; background: #0f172a; border-radius: 99px; }
+.report-bar { height: 100%; min-width: 0; border-radius: inherit; transition: width 0.25s ease; }
+.sales-bar { background: #3b82f6; }
+.requested-bar { background: #f59e0b; }
+.purchased-bar { background: #22c55e; }
+.searched-bar { background: #38bdf8; }
+.removed-bar { background: #ef4444; }
+.unavailable-bar { background: #fb7185; }
+.unmatched-bar { background: #c084fc; }
+.skipped-bar { background: #64748b; }
+.channel-bar { background: #a78bfa; }
+.interest-row { display: grid; gap: 7px; padding-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+.interest-name { overflow-wrap: anywhere; }
+.interest-value { display: grid; grid-template-columns: 105px 1fr; gap: 8px; align-items: center; color: #cbd5e1; font-size: 0.78rem; }
+.unfulfilled-value { grid-template-columns: 90px minmax(0, 1fr) 24px; }
+.report-legend { display: flex; gap: 16px; margin-top: 12px; color: #cbd5e1; font-size: 0.78rem; }
+.report-legend span { display: inline-flex; gap: 6px; align-items: center; }
+.report-legend i { width: 9px; height: 9px; border-radius: 50%; }
+.legend-requested { background: #f59e0b; }
+.legend-purchased { background: #22c55e; }
+.legend-searched { background: #38bdf8; }
+.report-empty { color: #94a3b8; font-size: 0.85rem; padding: 12px 0; }
+.report-error { color: #fca5a5; margin-bottom: 12px; }
+.additional-insights > summary { cursor: pointer; color: #93c5fd; margin: 20px 0; text-align: left; }
+.repeat-customer-table { font-size: 0.82rem; }
+.repeat-customer-table td small { display: block; color: #94a3b8; margin-top: 3px; }
+@media (max-width: 900px) {
+  .report-heading { flex-direction: column; }
+  .report-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .report-grid { grid-template-columns: 1fr; }
+  .report-bar-row { grid-template-columns: minmax(80px, 1fr) minmax(70px, 1.5fr) auto; }
+  .report-filters { align-items: stretch; width: 100%; }
+  .report-filters label { flex: 1; }
+}
 </style>

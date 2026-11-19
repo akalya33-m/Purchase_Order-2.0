@@ -2,7 +2,6 @@ import os
 import re
 from pathlib import Path
 import cv2
-import numpy as np
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import date
@@ -177,67 +176,114 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
 
 class InvoiceOCREngine:
     def __init__(self):
-        """Initializes PaddleOCR engine instance."""
+        """Initializes a production-oriented English OCR engine.
+
+        The installed PaddleOCR package supplies the compatible model weights.
+        Accuracy is improved through resolution-aware preprocessing and
+        multi-pass consensus rather than a model-specific API dependency.
+        """
         self.ocr = PaddleOCR(
             lang="en",
             use_angle_cls=True,
-            show_log=False
+            show_log=False,
         )
         self.extraction_percentage = 0.0
         self.confidence = 0.0
         self.recognized_lines = []
-        # Matches: "Item Name - 2", "Item Name: 5", "Item Name 10"
-        self.item_pattern = re.compile(r"([A-Za-z0-9\s]+?)\s*[-→:=]?\s*(\d+)$")
+        # Matches "Item Name - 2", "Item Name: 5", and "Item Name 10".
+        self.item_pattern = re.compile(
+            r"^(?P<name>.+?\S)\s*[-→:=]?\s*(?P<quantity>\d{1,3})$"
+        )
 
-    # Standalone quantity token: digits, optional leading x/-/: and common digit lookalikes (O, l, I).
-    _QTY_TOKEN = re.compile(r"[-:xX×]*[0-9OolI]{1,4}")
-    _TRAILING_QTY = re.compile(r"^(.*\S)\s*[-:=xX×]?\s*([0-9OolI]{1,3})$")
+    _QTY_TOKEN = re.compile(r"(?:[-:xX×]*\d{1,3}|[-:xX×]+[OolI])")
+    _TRAILING_QTY = re.compile(
+        r"^(?P<name>.+?\S)\s*[-:=xX×]?\s*(?P<quantity>\d{1,3}|[OolI])$"
+    )
     _DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1"})
+    _SUMMARY_LABELS = {
+        "id", "total", "subtotal", "grandtotal", "gst", "tax", "amount",
+        "price", "rate", "qty", "quantity", "invoice", "date", "customer",
+    }
+    _MAX_QUANTITY = 999
 
     @classmethod
-    def _digits(cls, text: str) -> str:
-        stripped = re.sub(r"[^0-9OolI]", "", text)
-        # Pure-letter tokens such as "Il" or "lo" are words, not quantities.
-        if not re.search(r"\d", stripped) and len(stripped) > 1:
-            return ""
-        return stripped.translate(cls._DIGIT_FIX)
+    def _parse_quantity_token(cls, text: str):
+        token = str(text or "").strip()
+        if not cls._QTY_TOKEN.fullmatch(token):
+            return None
+        if re.fullmatch(r"[-:xX×]*\d{1,3}", token):
+            digits = re.sub(r"[^0-9]", "", token)
+        else:
+            # OCR lookalikes are accepted only with an explicit quantity
+            # marker, so an item token such as "I" cannot become quantity 1.
+            if not re.fullmatch(r"[-:xX×]+[OolI]", token):
+                return None
+            digits = token[-1].translate(cls._DIGIT_FIX)
+        value = int(digits)
+        return value if 0 < value <= cls._MAX_QUANTITY else None
+
+    @classmethod
+    def _line_is_same_row(cls, current_line, candidate):
+        top = min(item["y_center"] - item["height"] / 2 for item in current_line)
+        bottom = max(item["y_center"] + item["height"] / 2 for item in current_line)
+        candidate_top = candidate["y_center"] - candidate["height"] / 2
+        candidate_bottom = candidate["y_center"] + candidate["height"] / 2
+        overlap = max(0.0, min(bottom, candidate_bottom) - max(top, candidate_top))
+        candidate_height = max(candidate["height"], 1.0)
+        line_height = max(bottom - top, 1.0)
+        return overlap / min(line_height, candidate_height) >= 0.45
 
     def _generate_ocr_variants(self, image_path: str):
         image = cv2.imread(image_path)
         if image is None:
-            return [("original", image_path, 1.0)]
+            raise ValueError(f"Unable to decode image at {image_path}")
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Small photos lose strokes in detection; upscale and flatten uneven lighting.
+        # Small photos lose strokes in detection.  Keep the original dimensions
+        # for output boxes, but give the recognizer at least 1600 px of width.
         scale = 1.0
-        if gray.shape[1] < 1400:
-            scale = min(4.0, 1400.0 / gray.shape[1])
+        if gray.shape[1] < 1600:
+            scale = min(4.0, 1600.0 / gray.shape[1])
             gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        background = cv2.medianBlur(cv2.dilate(gray, np.ones((15, 15), np.uint8)), 21)
-        flattened = cv2.normalize(
-            255 - cv2.absdiff(gray, background), None, 0, 255, cv2.NORM_MINMAX
-        )
-        flattened_bgr = cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR)
-        upscaled_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
-        denoised = cv2.bilateralFilter(gray, 9, 75, 75)
-        adaptive = cv2.adaptiveThreshold(
-            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
-        )
+        # Keep the source geometry intact.  A tilt estimate made from all
+        # glyphs is unreliable on sparse invoices and can rotate the page in
+        # the wrong direction; Paddle's angle classifier handles line rotation.
+        deskewed = gray
 
+        # CLAHE plus large-scale background subtraction handles shadows and
+        # yellow/grey paper without destroying thin character strokes.
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        contrast = clahe.apply(gray)
-        sharpen = cv2.addWeighted(contrast, 1.5, cv2.GaussianBlur(contrast, (0, 0), 2), -0.5, 0)
-        _, otsu = cv2.threshold(sharpen, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        contrast = clahe.apply(deskewed)
+        background = cv2.GaussianBlur(contrast, (0, 0), 21)
+        flattened = cv2.divide(contrast, background, scale=255)
+        denoised = cv2.bilateralFilter(contrast, 7, 45, 45)
+        adaptive = cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 41, 12
+        )
+        sharpen = cv2.addWeighted(contrast, 1.35, cv2.GaussianBlur(contrast, (0, 0), 1.5), -0.35, 0)
 
-        return [
-            ("original", image_path, 1.0),
-            ("upscaled", upscaled_bgr, scale),
-            ("flattened-lighting", flattened_bgr, scale),
+        variants = [
+            ("source", image, 1.0),
+            ("upscaled", cv2.cvtColor(deskewed, cv2.COLOR_GRAY2BGR), scale),
+            ("lighting-normalized", cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR), scale),
             ("adaptive-threshold", adaptive, scale),
-            ("otsu-sharpen", otsu, scale),
+            ("sharpened", cv2.cvtColor(sharpen, cv2.COLOR_GRAY2BGR), scale),
         ]
+        # Do not assume a particular ink color. Different pen colors and paper
+        # lighting can make one channel substantially clearer than grayscale.
+        for index, channel in enumerate(cv2.split(image)):
+            channel = cv2.resize(
+                channel,
+                None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv2.INTER_CUBIC,
+            ) if scale != 1.0 else channel
+            variants.append((f"channel-{index}", channel, scale))
+        return variants
 
     @staticmethod
     def _line_text_confidence(line):
@@ -270,9 +316,7 @@ class InvoiceOCREngine:
             if not current_line:
                 current_line.append(item)
                 continue
-            avg_h = sum(i["height"] for i in current_line) / len(current_line)
-            y_tolerance = max(12.0, avg_h * 0.6)
-            if abs(item["y_center"] - current_line[0]["y_center"]) < y_tolerance:
+            if self._line_is_same_row(current_line, item):
                 current_line.append(item)
             else:
                 current_line.sort(key=lambda i: i["x1"])
@@ -289,13 +333,12 @@ class InvoiceOCREngine:
 
         extracted_pairs = []
         recognized_lines = []
-        summary_labels = {"id", "total", "subtotal", "gst"}
         for line in grouped_lines:
             item_texts = [item["text"] for item in line]
             full_line = " ".join(item_texts).strip()
             item_name = ""
             quantity = None
-
+            quantity_confidence = 0.0
             quantity_index = next(
                 (
                     index
@@ -304,27 +347,41 @@ class InvoiceOCREngine:
                 ),
                 None,
             )
+
             if quantity_index is not None:
-                quantity_text = self._digits(item_texts[quantity_index])
-                if quantity_text:
-                    quantity = int(quantity_text)
-                    item_name = re.sub(r"\s+[xX�]$", "", " ".join(item_texts[:quantity_index]).strip(" -:="))
+                quantity = self._parse_quantity_token(item_texts[quantity_index])
+                quantity_confidence = line[quantity_index]["score"]
+                item_name = " ".join(item_texts[:quantity_index]).strip(" -:=")
             else:
                 match = self.item_pattern.search(full_line)
                 if match:
-                    item_name = match.group(1).strip()
-                    quantity = int(match.group(2).strip())
+                    item_name = match.group("name").strip()
+                    quantity = self._parse_quantity_token(match.group("quantity"))
+                    quantity_confidence = self._line_text_confidence(line)
                 else:
                     match = self._TRAILING_QTY.search(full_line)
-                    if match and self._digits(match.group(2)):
-                        item_name = re.sub(r"\s+[xX�]$", "", match.group(1).strip(" -:="))
-                        quantity = int(self._digits(match.group(2)))
+                    if match:
+                        item_name = match.group("name").strip(" -:=")
+                        quantity = self._parse_quantity_token(match.group("quantity"))
+                        quantity_confidence = self._line_text_confidence(line)
+                if not item_name:
+                    item_name = full_line.strip(" -:=")
 
             item_name = re.sub(r"\s+[xX\u00d7]$", "", item_name).strip(" -:=")
             normalized_line = re.sub(r"[^a-z0-9]", "", full_line.lower())
             normalized_name = re.sub(r"[^a-z0-9]", "", item_name.lower())
-            is_summary_line = normalized_name in summary_labels or normalized_line in summary_labels
-            is_item_candidate = bool(item_name and quantity is not None and quantity > 0 and not is_summary_line)
+            is_summary_line = (
+                normalized_name in self._SUMMARY_LABELS
+                or normalized_line in self._SUMMARY_LABELS
+            )
+            item_confidence = self._line_text_confidence(
+                line[:quantity_index] if quantity_index is not None else line
+            )
+            is_item_candidate = bool(
+                item_name
+                and quantity is not None
+                and not is_summary_line
+            )
 
             if is_item_candidate:
                 parse_reason = None
@@ -339,15 +396,28 @@ class InvoiceOCREngine:
 
             recognized_lines.append({
                 "text": full_line,
+                "item_name": item_name,
+                "quantity": quantity,
                 "confidence": self._line_text_confidence(line),
+                "item_confidence": item_confidence,
+                "quantity_confidence": quantity_confidence,
                 "is_item_candidate": is_item_candidate,
                 "parse_reason": parse_reason,
+                "bounding_box": [
+                    min(i["x1"] for i in line),
+                    min(i["y_center"] - i["height"] / 2 for i in line),
+                    max(i["x2"] for i in line),
+                    max(i["y_center"] + i["height"] / 2 for i in line),
+                ],
             })
 
             if is_item_candidate:
                 extracted_pairs.append({
                     "item_name": item_name,
                     "quantity": quantity,
+                    "item_confidence": item_confidence,
+                    "quantity_confidence": quantity_confidence,
+                    "line_confidence": self._line_text_confidence(line),
                     "bounding_box": [
                         min(i["x1"] for i in line),
                         min(i["y_center"] - i["height"] / 2 for i in line),
@@ -361,61 +431,424 @@ class InvoiceOCREngine:
         ) if grouped_lines else 0.0
         return extracted_pairs, confidence, extraction_percentage, recognized_lines
 
+    @staticmethod
+    def _quantity_crop_variants(crop):
+        """Create color-agnostic variants for a row's quantity search area."""
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if len(crop.shape) == 3 else crop
+        scale = min(4.0, 1200.0 / max(gray.shape[1], 1))
+        if scale > 1.0:
+            gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        contrast = clahe.apply(gray)
+        background = cv2.GaussianBlur(contrast, (0, 0), 15)
+        flattened = cv2.divide(contrast, background, scale=255)
+        adaptive = cv2.adaptiveThreshold(
+            contrast, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 31, 8
+        )
+        variants = [
+            ("gray", cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), scale),
+            ("contrast", cv2.cvtColor(contrast, cv2.COLOR_GRAY2BGR), scale),
+            ("normalized", cv2.cvtColor(flattened, cv2.COLOR_GRAY2BGR), scale),
+            ("adaptive", adaptive, scale),
+        ]
+        if len(crop.shape) == 3:
+            for index, channel in enumerate(cv2.split(crop)):
+                channel = cv2.resize(
+                    channel, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+                ) if scale > 1.0 else channel
+                variants.append((f"channel-{index}", channel, scale))
+        return variants
+
+    @classmethod
+    def _quantity_candidates(cls, results):
+        candidates = []
+        if not results or not results[0]:
+            return candidates
+        for box, (text, score) in results[0]:
+            y_center = sum(point[1] for point in box) / len(box)
+            token_text = str(text or "").strip()
+            numeric_tokens = re.findall(r"[-:xX×]*[0-9OolI]{1,3}", token_text)
+            for token in numeric_tokens:
+                quantity = cls._parse_quantity_token(token)
+                if quantity is not None:
+                    candidates.append((quantity, float(score), y_center))
+        return candidates
+
+    def _recover_row_quantities(self, image, recognized_lines):
+        """Recover quantities placed in a separate column from their item row."""
+        recovered = []
+        height, width = image.shape[:2]
+        for line in recognized_lines:
+            if line.get("is_item_candidate") or not line.get("item_name"):
+                continue
+            x1, y1, x2, y2 = line["bounding_box"]
+            row_height = max(y2 - y1, 12.0)
+            top = max(0, int(y1 - row_height * 0.9))
+            bottom = min(height, int(y2 + row_height * 0.9))
+            left = min(width - 1, max(0, int(x2 + max(8.0, width * 0.015))))
+            if left >= width - 2 or bottom <= top:
+                continue
+            crop = image[top:bottom, left:width]
+            votes = []
+            expected_y = ((y1 + y2) / 2.0 - top)
+            for _, variant, scale in self._quantity_crop_variants(crop):
+                for quantity, score, y_center in self._quantity_candidates(
+                    self.ocr.ocr(variant, cls=True)
+                ):
+                    scaled_expected_y = expected_y * scale
+                    y_tolerance = max(18.0, (y2 - y1) * scale * 0.45)
+                    if abs(y_center - scaled_expected_y) <= y_tolerance:
+                        votes.append((quantity, score))
+            if not votes:
+                continue
+            grouped = {}
+            for quantity, score in votes:
+                entry = grouped.setdefault(quantity, {"count": 0, "scores": []})
+                entry["count"] += 1
+                entry["scores"].append(score)
+            quantity, evidence = max(
+                grouped.items(),
+                key=lambda item: (
+                    item[1]["count"],
+                    sum(item[1]["scores"]) / len(item[1]["scores"]),
+                ),
+            )
+            mean_score = sum(evidence["scores"]) / len(evidence["scores"])
+            # A single weak crop result is not enough to make a billing decision.
+            if evidence["count"] < 2 and mean_score < 0.90:
+                continue
+            line_confidence = round(
+                (float(line.get("item_confidence", 0.0)) + mean_score) / 2,
+                4,
+            )
+            line["quantity"] = quantity
+            line["quantity_confidence"] = round(mean_score, 4)
+            line["is_item_candidate"] = True
+            line["parse_reason"] = None
+            recovered.append({
+                "item_name": line["item_name"],
+                "quantity": quantity,
+                "item_confidence": line.get("item_confidence", 0.0),
+                "quantity_confidence": round(mean_score, 4),
+                "line_confidence": line_confidence,
+                "bounding_box": line["bounding_box"],
+                "_evidence_count": evidence["count"],
+            })
+        return recovered
+
+    @staticmethod
+    def _same_physical_row(first, second):
+        first_box = first["bounding_box"]
+        second_box = second["bounding_box"]
+        first_top, first_bottom = first_box[1], first_box[3]
+        second_top, second_bottom = second_box[1], second_box[3]
+        overlap = max(0.0, min(first_bottom, second_bottom) - max(first_top, second_top))
+        first_height = max(first_bottom - first_top, 1.0)
+        second_height = max(second_bottom - second_top, 1.0)
+        return overlap / min(first_height, second_height) >= 0.45
+
+    @staticmethod
+    def _same_item_text(first, second):
+        from difflib import SequenceMatcher
+
+        first_name = re.sub(r"[^a-z0-9]", "", str(first.get("item_name", "")).lower())
+        second_name = re.sub(r"[^a-z0-9]", "", str(second.get("item_name", "")).lower())
+        if sum(char.isalpha() for char in first_name) < 2 or sum(
+            char.isalpha() for char in second_name
+        ) < 2:
+            return False
+        return (
+            first_name in second_name
+            or second_name in first_name
+            or SequenceMatcher(None, first_name, second_name).ratio() >= 0.60
+        )
+
+    @classmethod
+    def _deduplicate_recognized_lines(cls, lines):
+        deduplicated = []
+        for line in lines:
+            if not line.get("item_name"):
+                deduplicated.append(line)
+                continue
+            duplicate_index = next(
+                (
+                    index for index, existing in enumerate(deduplicated)
+                    if existing.get("item_name")
+                    and cls._same_physical_row(existing, line)
+                    and cls._same_item_text(existing, line)
+                ),
+                None,
+            )
+            if duplicate_index is None:
+                deduplicated.append(line)
+                continue
+            existing = deduplicated[duplicate_index]
+            if existing.get("quantity_review_required"):
+                continue
+            quantities = {
+                existing.get("quantity"),
+                line.get("quantity"),
+            }
+            if (
+                existing.get("is_item_candidate")
+                and line.get("is_item_candidate")
+                and len(quantities) > 1
+            ):
+                conflict = max(
+                    (existing, line),
+                    key=lambda item: (
+                        item.get("item_confidence", 0.0),
+                        item.get("confidence", 0.0),
+                        len(item.get("item_name", "")),
+                    ),
+                ).copy()
+                conflict["quantity"] = None
+                conflict["quantity_confidence"] = 0.0
+                conflict["is_item_candidate"] = False
+                conflict["quantity_review_required"] = True
+                conflict["parse_reason"] = (
+                    "Conflicting quantities were detected for this physical OCR row."
+                )
+                deduplicated[duplicate_index] = conflict
+                continue
+            current_rank = (
+                line.get("quantity_confidence", 0.0),
+                line.get("confidence", 0.0),
+                len(line.get("item_name", "")),
+            )
+            existing_rank = (
+                existing.get("quantity_confidence", 0.0),
+                existing.get("confidence", 0.0),
+                len(existing.get("item_name", "")),
+            )
+            if current_rank > existing_rank:
+                deduplicated[duplicate_index] = line
+        return sorted(deduplicated, key=lambda line: line["bounding_box"][1])
+
+    @classmethod
+    def _resolve_extracted_row_conflicts(cls, pairs, recognized_lines):
+        resolved = []
+        conflict_rows = []
+        for pair in sorted(pairs, key=lambda item: item["bounding_box"][1]):
+            duplicate_index = next(
+                (
+                    index for index, existing in enumerate(resolved)
+                    if cls._same_physical_row(existing, pair)
+                    and cls._same_item_text(existing, pair)
+                ),
+                None,
+            )
+            if duplicate_index is None:
+                resolved.append(pair)
+                continue
+            existing = resolved[duplicate_index]
+            if existing["quantity"] != pair["quantity"]:
+                conflict_rows.append((existing, pair))
+                resolved.pop(duplicate_index)
+                continue
+            current_rank = (
+                pair.get("quantity_confidence", 0.0),
+                pair.get("line_confidence", 0.0),
+                len(pair.get("item_name", "")),
+            )
+            existing_rank = (
+                existing.get("quantity_confidence", 0.0),
+                existing.get("line_confidence", 0.0),
+                len(existing.get("item_name", "")),
+            )
+            if current_rank > existing_rank:
+                resolved[duplicate_index] = pair
+
+        for first, second in conflict_rows:
+            for line in recognized_lines:
+                if (
+                    cls._same_physical_row(line, first)
+                    and cls._same_item_text(line, first)
+                ):
+                    line["quantity"] = None
+                    line["quantity_confidence"] = 0.0
+                    line["is_item_candidate"] = False
+                    line["quantity_review_required"] = True
+                    line["parse_reason"] = (
+                        "Conflicting quantities were detected for this physical OCR row."
+                    )
+        return resolved
+
     def extract_items_from_image(self, image_path: str):
-        """Scan an image with multiple OCR variants and extract the best item list."""
+        """Scan an image and return only OCR rows supported by consensus.
+
+        A single OCR pass can hallucinate a quantity from a border, total, or
+        table line.  Requiring independent preprocessing passes to agree is
+        substantially safer than selecting the pass with the largest row
+        count, while a very high-confidence original pass is retained for
+        clean documents.
+        """
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image not found at {image_path}")
 
-        best_result = ([], 0.0, 0.0, [])
-        best_quality = (-1, -1.0, -1.0)
         all_pairs = []
-        for _, variant, scale in self._generate_ocr_variants(image_path):
+        all_results = []
+        variants = self._generate_ocr_variants(image_path)
+        for _, variant, scale in variants:
             results = self.ocr.ocr(variant, cls=True)
             extracted_pairs, confidence, extraction_percentage, recognized_lines = self._extract_from_results(results)
             if scale != 1.0:
                 for pair in extracted_pairs:
                     pair["bounding_box"] = [coord / scale for coord in pair["bounding_box"]]
+                for line in recognized_lines:
+                    line["bounding_box"] = [coord / scale for coord in line["bounding_box"]]
             all_pairs.append((confidence, extracted_pairs))
-            quality = (len(extracted_pairs), extraction_percentage, confidence)
-            if quality > best_quality:
-                best_result = (extracted_pairs, confidence, extraction_percentage, recognized_lines)
-                best_quality = quality
+            all_results.append(
+                (len(extracted_pairs), extraction_percentage, confidence, recognized_lines)
+            )
 
-        merged = self._merge_variant_pairs(best_result[0], all_pairs)
-        self.confidence = best_result[1]
-        self.extraction_percentage = best_result[2]
-        self.recognized_lines = best_result[3]
+        best_index = max(
+            range(len(all_results)),
+            key=lambda index: self._result_quality(all_results[index][3]),
+        )
+        best_confidence = all_results[best_index][2]
+        best_lines = all_results[best_index][3]
+        source_image = cv2.imread(image_path)
+        if source_image is None:
+            raise ValueError(f"Unable to decode image at {image_path}")
+        recovered_pairs = self._recover_row_quantities(source_image, best_lines)
+        if recovered_pairs:
+            all_pairs.append((best_confidence, recovered_pairs))
+        best_lines = self._deduplicate_recognized_lines(best_lines)
+        merged = self._merge_variant_pairs(all_pairs)
+        merged = self._resolve_extracted_row_conflicts(merged, best_lines)
+        self.confidence = best_confidence
+        self.extraction_percentage = round(
+            (len(merged) / len(best_lines)) * 100, 2
+        ) if best_lines else 0.0
+        self.recognized_lines = best_lines
         return merged
 
     @staticmethod
-    def _merge_variant_pairs(best_pairs, all_pairs):
+    def _result_quality(recognized_lines):
+        item_lines = [
+            line for line in recognized_lines if line.get("is_item_candidate")
+        ]
+        if not item_lines:
+            return (-1.0, -1, -1, -1)
+        mean_quantity_confidence = sum(
+            line.get("quantity_confidence", 0.0) for line in item_lines
+        ) / len(item_lines)
+        high_confidence_rows = sum(
+            line.get("quantity_confidence", 0.0) >= 0.75
+            for line in item_lines
+        )
+        return (
+            round(mean_quantity_confidence, 4),
+            high_confidence_rows,
+            len(item_lines),
+            -sum(
+                line.get("quantity_confidence", 0.0) < 0.5
+                for line in recognized_lines
+            ),
+        )
+
+    @staticmethod
+    def _merge_variant_pairs(all_pairs):
         """Recover rows the best variant missed, but only when at least two variants agree on name and quantity."""
         from difflib import SequenceMatcher
 
         def key(name):
             return re.sub(r"[^a-z0-9]", "", name.lower())
 
-        merged = list(best_pairs)
         votes = []
-        for _, pairs in all_pairs:
+        for confidence, pairs in all_pairs:
             for pair in pairs:
                 for vote in votes:
-                    if vote["quantity"] == pair["quantity"] and SequenceMatcher(
-                        None, key(vote["item_name"]), key(pair["item_name"])
-                    ).ratio() >= 0.9:
+                    if (
+                        vote["quantity"] == pair["quantity"]
+                        and InvoiceOCREngine._same_physical_row(vote, pair)
+                        and SequenceMatcher(
+                            None, key(vote["item_name"]), key(pair["item_name"])
+                        ).ratio() >= 0.86
+                    ):
                         vote["count"] += 1
+                        vote["confidence"] = max(
+                            vote["confidence"],
+                            pair.get("line_confidence", confidence),
+                        )
                         break
                 else:
-                    votes.append({**pair, "count": 1})
+                    votes.append({
+                        **pair,
+                        "count": pair.get("_evidence_count", 1),
+                        "confidence": pair.get("line_confidence", confidence),
+                    })
+        accepted = []
         for vote in votes:
-            if vote["count"] < 2:
+            # Require cross-variant agreement unless one pass has strong
+            # evidence for the complete row.
+            if vote["count"] < 2 and vote["confidence"] < 0.90:
                 continue
-            already = any(
-                SequenceMatcher(None, key(vote["item_name"]), key(p["item_name"])).ratio() >= 0.8
-                for p in merged
+            normalized = key(vote["item_name"])
+            if sum(char.isalpha() for char in normalized) < 2:
+                continue
+            vote["normalized"] = normalized
+            accepted.append(vote)
+
+        # Detector variants sometimes return a complete row and a shorter
+        # fragment from the same y-position (for example "Medium" in
+        # "Kangaro Stapler Medium"). Keep the stronger, more complete row.
+        accepted.sort(
+            key=lambda item: (
+                item["bounding_box"][1],
+                -item["count"],
+                -item["confidence"],
+                -len(item["normalized"]),
             )
-            if not already:
-                merged.append({k: v for k, v in vote.items() if k != "count"})
+        )
+        merged_votes = []
+        for vote in accepted:
+            duplicate_index = None
+            for index, existing in enumerate(merged_votes):
+                same_row = abs(
+                    vote["bounding_box"][1] - existing["bounding_box"][1]
+                ) <= max(
+                    12.0,
+                    (vote["bounding_box"][3] - vote["bounding_box"][1]) * 0.75,
+                )
+                if not same_row:
+                    continue
+                similarity = SequenceMatcher(
+                    None, vote["normalized"], existing["normalized"]
+                ).ratio()
+                contained = (
+                    vote["normalized"] in existing["normalized"]
+                    or existing["normalized"] in vote["normalized"]
+                )
+                same_quantity_row = (
+                    vote["quantity"] == existing["quantity"]
+                    and InvoiceOCREngine._same_physical_row(vote, existing)
+                )
+                if contained or same_quantity_row or similarity >= 0.86:
+                    duplicate_index = index
+                    break
+            if duplicate_index is None:
+                merged_votes.append(vote)
+                continue
+            existing = merged_votes[duplicate_index]
+            current_rank = (
+                vote["count"], vote["confidence"], len(vote["normalized"])
+            )
+            existing_rank = (
+                existing["count"], existing["confidence"], len(existing["normalized"])
+            )
+            if current_rank > existing_rank:
+                merged_votes[duplicate_index] = vote
+
+        merged = [
+            {
+                k: v for k, v in vote.items()
+                if k not in {"count", "confidence", "normalized", "_evidence_count"}
+            }
+            for vote in merged_votes
+        ]
         merged.sort(key=lambda p: p["bounding_box"][1])
         return merged
 

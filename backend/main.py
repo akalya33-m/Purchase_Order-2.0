@@ -1,18 +1,23 @@
 import os
 import tempfile
+from datetime import date
+from typing import List, Literal, Optional
+from uuid import UUID
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
-from pydantic import BaseModel
-from typing import List, Optional
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Header
+from pydantic import BaseModel, Field
 from backend import ocr_engine
 from backend.matching_service import HybridMatcher
 from backend import smtp_service
+from backend.supplier_bill_routes import create_supplier_bill_router
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
-AUTHORIZED_PASSWORD = os.getenv("AUTHORIZED_PASSWORD", "worker123")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+AUTHORIZED_PASSWORD = os.getenv("AUTHORIZED_PASSWORD")
+OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
+LOW_STOCK_THRESHOLD = 5
 app = FastAPI(title="Stationery Inventory & Billing System API")
 matcher = HybridMatcher()
 
@@ -41,6 +46,28 @@ def ensure_customer_address_schema():
     try:
         cursor = conn.cursor()
         cursor.execute("ALTER TABLE customer_details ADD COLUMN IF NOT EXISTS address2 TEXT NOT NULL DEFAULT ''")
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS customer_order_activity (
+                   id BIGSERIAL PRIMARY KEY,
+                   session_id UUID NOT NULL,
+                   event_type VARCHAR(32) NOT NULL,
+                   customer_id TEXT,
+                   item_name VARCHAR(200),
+                   quantity INTEGER,
+                   previous_quantity INTEGER,
+                   channel VARCHAR(16),
+                   bill_number VARCHAR(100),
+                   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+               )"""
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_customer_order_activity_session "
+            "ON customer_order_activity (session_id, event_type)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_customer_order_activity_created "
+            "ON customer_order_activity (created_at)"
+        )
         conn.commit()
         cursor.close()
     finally:
@@ -82,6 +109,30 @@ class FinalizeOrderRequest(BaseModel):
     delivery_address: Optional[str] = None
     items: List[CartItem]
     edit_logs: List[PreBillingEditRequest] = []
+    session_id: Optional[UUID] = None
+    order_mode: Optional[Literal["ocr", "manual"]] = None
+
+class OrderActivityRequest(BaseModel):
+    session_id: UUID
+    event_type: Literal[
+        "session_started",
+        "order_mode_selected",
+        "item_searched",
+        "item_requested",
+        "item_added",
+        "item_quantity_changed",
+        "item_removed",
+        "item_unavailable",
+        "item_unmatched",
+        "item_skipped",
+        "checkout_started",
+    ]
+    customer_id: Optional[str] = Field(default=None, max_length=100)
+    item_name: Optional[str] = Field(default=None, max_length=200)
+    quantity: Optional[int] = Field(default=None, ge=0, le=1000000)
+    previous_quantity: Optional[int] = Field(default=None, ge=0, le=1000000)
+    channel: Optional[Literal["ocr", "manual"]] = None
+
 class UpdateStockRequest(BaseModel):
     role: str = "admin"
     password: str
@@ -121,6 +172,29 @@ def normalize_customer_value(value):
     return " ".join(str(value or "").split()).casefold()
 
 
+def _fetch_low_stock_items(cursor):
+    cursor.execute(
+        """SELECT item, quantity
+           FROM godown_stock
+           WHERE quantity <= %s
+           ORDER BY item ASC""",
+        (LOW_STOCK_THRESHOLD,),
+    )
+    return cursor.fetchall()
+
+
+def _send_low_stock_alert(items):
+    if not OWNER_EMAIL or not items:
+        return False
+    return smtp_service.send_low_stock_email(
+        recipient_email=OWNER_EMAIL,
+        items=[
+            {"item_name": item["item"], "remaining_quantity": item["quantity"]}
+            for item in items
+        ],
+    )
+
+
 def authorize_stock_operator(role: str, password: str):
     normalized_role = (role or "").strip().lower()
     if normalized_role not in {"admin", "authorized_person"}:
@@ -129,6 +203,9 @@ def authorize_stock_operator(role: str, password: str):
     if password != expected_password:
         raise HTTPException(status_code=401, detail=f"Unauthorized: Invalid password for role '{normalized_role}'.")
     return normalized_role
+
+app.include_router(create_supplier_bill_router(get_db, authorize_stock_operator))
+
 
 @app.post("/admin/auth/verify")
 def verify_admin_access(req: AdminAuthRequest):
@@ -424,6 +501,74 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
         processed_items = []
         requested_by_item = {}
 
+        def same_physical_row(first, second):
+            first_box = first.get("bounding_box")
+            second_box = second.get("bounding_box")
+            if not first_box or not second_box:
+                return False
+            overlap = max(
+                0.0,
+                min(first_box[3], second_box[3]) - max(first_box[1], second_box[1]),
+            )
+            first_height = max(first_box[3] - first_box[1], 1.0)
+            second_height = max(second_box[3] - second_box[1], 1.0)
+            return overlap / min(first_height, second_height) >= 0.45
+
+        def append_result(result_data):
+            duplicate_index = next(
+                (
+                    index for index, existing in enumerate(processed_items)
+                    if existing.get("godown_item_id")
+                    and existing.get("godown_item_id") == result_data.get("godown_item_id")
+                    and same_physical_row(existing, result_data)
+                ),
+                None,
+            )
+            if duplicate_index is None:
+                processed_items.append(result_data)
+                return
+            existing = processed_items[duplicate_index]
+            existing_rank = (
+                existing.get("status") == "MATCHED",
+                existing.get("confidence", 0.0),
+            )
+            current_rank = (
+                result_data.get("status") == "MATCHED",
+                result_data.get("confidence", 0.0),
+            )
+            if current_rank > existing_rank:
+                processed_items[duplicate_index] = result_data
+
+        quantity_pending_lines = [
+            line for line in recognized_lines
+            if not line.get("is_item_candidate")
+            and line.get("item_name")
+            and (
+                line.get("quantity_review_required")
+                or line.get("parse_reason")
+                == "No quantity was recognized at the end of this OCR line."
+            )
+        ]
+        for line in quantity_pending_lines:
+            result = matcher.match_item(
+                db,
+                str(line["item_name"]),
+                1,
+                surrounding_items,
+                line.get("bounding_box"),
+            )
+            result_data = result.model_dump(mode="json", exclude_none=True)
+            if result.status == "MATCHED":
+                result_data["status"] = "QUANTITY_REQUIRED"
+                result_data["requested_qty"] = None
+                result_data["reason"] = (
+                    "Conflicting quantities were detected. Enter the quantity to continue."
+                    if line.get("quantity_review_required")
+                    else "Item matched. Enter the quantity to continue."
+                )
+                line["quantity_pending"] = True
+                append_result(result_data)
+
         for item in extracted_raw:
             result = matcher.match_item(
                 db,
@@ -446,12 +591,19 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
                         f"Insufficient stock (Available: {result.available_qty}, "
                         f"Requested across slip: {total_requested})"
                     )
-            processed_items.append(result_data)
+            append_result(result_data)
+
+        processed_items.sort(
+            key=lambda item: (
+                (item.get("bounding_box") or [0.0, 0.0])[1],
+                (item.get("bounding_box") or [0.0, 0.0])[0],
+            )
+        )
 
         cursor = db.cursor()
         cursor.execute(
             "SELECT id, item, quantity, price, gst_percentage "
-            "FROM godown_stock WHERE quantity > 0 ORDER BY item ASC"
+            "FROM godown_stock WHERE quantity > 0 AND price > 0 ORDER BY item ASC"
         )
         return {
             "extracted_items": processed_items,
@@ -496,6 +648,18 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
             if (saved_addresses and not address_is_saved) or (not saved_addresses and delivery_address):
                 raise HTTPException(status_code=400, detail="Choose one of this customer's saved addresses.")
 
+        item_names = [i.item_name for i in req.items]
+        cursor.execute(
+            "SELECT item FROM godown_stock WHERE item = ANY(%s) AND price <= 0",
+            (item_names,),
+        )
+        unpriced = [row["item"] for row in cursor.fetchall()]
+        if unpriced:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Selling price is not set yet for: {', '.join(unpriced)}. Ask an admin to set it.",
+            )
+
         subtotal = sum(i.quantity * i.unit_price for i in req.items)
         total_gst = sum((i.quantity * i.unit_price * i.gst_percentage) / 100 for i in req.items)
         grand_total = subtotal + total_gst
@@ -508,17 +672,29 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
                VALUES (%s, %s, CURRENT_DATE, %s, %s, %s, 'FINALIZED')""",
             (bill_num, req.customer_id, subtotal, total_gst, grand_total)
         )
+        if req.session_id:
+            cursor.execute(
+                """INSERT INTO customer_order_activity
+                   (session_id, event_type, customer_id, channel, bill_number)
+                   VALUES (%s, 'bill_completed', %s, %s, %s)""",
+                (str(req.session_id), req.customer_id, req.order_mode, bill_num),
+            )
 
         for item in req.items:
             gst_amt = (item.quantity * item.unit_price * item.gst_percentage) / 100
             line_tot = (item.quantity * item.unit_price) + gst_amt
             
             cursor.execute(
-                """INSERT INTO purchase_order_items (bill_number, item_name, quantity, unit_price, gst_percentage, gst_amount, line_total)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                (bill_num, item.item_name, item.quantity, item.unit_price, item.gst_percentage, gst_amt, line_tot)
+                """INSERT INTO purchase_order_items (bill_number, item_name, quantity, unit_price, gst_percentage,                 gst_amount, line_total)
+                                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                                (bill_num, item.item_name, item.quantity, item.unit_price, item.gst_percentage, gst_amt, line_tot)
             )
-            cursor.execute("UPDATE godown_stock SET quantity = quantity - %s WHERE item = %s", (item.quantity, item.item_name))
+            cursor.execute(
+                """UPDATE godown_stock
+                   SET quantity = quantity - %s
+                   WHERE item = %s""",
+                (item.quantity, item.item_name),
+            )
 
         for edit in req.edit_logs:
             delta = edit.old_quantity - edit.new_quantity
@@ -537,7 +713,11 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
             (req.customer_id,)
         )
 
+        low_stock_items = _fetch_low_stock_items(cursor)
+
         db.commit()
+
+        low_stock_email_sent = _send_low_stock_alert(low_stock_items)
 
         email_sent = False
         if cust_info and cust_info['email']:
@@ -564,14 +744,405 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
             )
 
         return {"status": "SUCCESS", "bill_number": bill_num, "grand_total": grand_total,
-                "email_sent": email_sent}
+                "email_sent": email_sent, "low_stock_email_sent": low_stock_email_sent}
 
     except HTTPException:
         db.rollback()
         raise
     except Exception as e:
         db.rollback()
+        try:
+            low_stock_items = _fetch_low_stock_items(db.cursor())
+            _send_low_stock_alert(low_stock_items)
+        except Exception as alert_error:
+            print(f"Failed to check/send low-stock alert after order failure: {alert_error}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/customer/order-activity")
+def record_order_activity(req: OrderActivityRequest, db=Depends(get_db)):
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """INSERT INTO customer_order_activity
+               (session_id, event_type, customer_id, item_name, quantity,
+                previous_quantity, channel)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+            (
+                str(req.session_id),
+                req.event_type,
+                req.customer_id,
+                req.item_name,
+                req.quantity,
+                req.previous_quantity,
+                req.channel,
+            ),
+        )
+        db.commit()
+        return {"status": "SUCCESS"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Unable to record order activity: {e}")
+
+@app.get("/admin/reports/sales")
+def get_sales_report(
+    from_date: date,
+    to_date: date,
+    role: str = Header(..., alias="X-Admin-Role"),
+    password: str = Header(..., alias="X-Admin-Password"),
+    db=Depends(get_db),
+):
+    authorize_stock_operator(role, password)
+    if from_date > to_date:
+        raise HTTPException(status_code=400, detail="Start date must be on or before end date.")
+
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """SELECT COUNT(*) AS order_count,
+                      COALESCE(SUM(grand_total), 0) AS revenue,
+                      COALESCE(SUM(total_gst), 0) AS gst_collected
+               FROM purchase_orders
+               WHERE purchase_date >= %s AND purchase_date <= %s
+                 AND status IN ('FINALIZED', 'EDITED')""",
+            (from_date, to_date),
+        )
+        totals = cursor.fetchone()
+
+        cursor.execute(
+            """SELECT purchase_date, COUNT(*) AS order_count,
+                      COALESCE(SUM(grand_total), 0) AS revenue
+               FROM purchase_orders
+               WHERE purchase_date >= %s AND purchase_date <= %s
+                 AND status IN ('FINALIZED', 'EDITED')
+               GROUP BY purchase_date ORDER BY purchase_date""",
+            (from_date, to_date),
+        )
+        daily_sales = [
+            {
+                "date": row["purchase_date"].isoformat(),
+                "order_count": int(row["order_count"]),
+                "revenue": float(row["revenue"]),
+            }
+            for row in cursor.fetchall()
+        ]
+
+        cursor.execute(
+            """SELECT order_item.item_name,
+                      SUM(order_item.quantity) AS purchased_quantity,
+                      COALESCE(SUM(order_item.line_total), 0) AS sales_value
+               FROM purchase_order_items AS order_item
+               JOIN purchase_orders AS orders USING (bill_number)
+               WHERE orders.purchase_date >= %s AND orders.purchase_date <= %s
+                 AND orders.status IN ('FINALIZED', 'EDITED')
+               GROUP BY order_item.item_name
+               ORDER BY purchased_quantity DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        purchased_items = {
+            row["item_name"]: {
+                "purchased_quantity": int(row["purchased_quantity"]),
+                "sales_value": float(row["sales_value"]),
+            }
+            for row in cursor.fetchall()
+        }
+
+        cursor.execute(
+            """SELECT item_name, COUNT(DISTINCT session_id) AS searched_sessions
+               FROM customer_order_activity
+               WHERE event_type = 'item_searched'
+                 AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                 AND item_name IS NOT NULL
+               GROUP BY item_name ORDER BY searched_sessions DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        searched_items = {
+            row["item_name"]: int(row["searched_sessions"])
+            for row in cursor.fetchall()
+        }
+
+        cursor.execute(
+            """SELECT item_name,
+                      SUM(CASE
+                            WHEN event_type = 'item_requested' THEN COALESCE(quantity, 0)
+                            WHEN event_type = 'item_quantity_changed'
+                              THEN GREATEST(COALESCE(quantity, 0) - COALESCE(previous_quantity, 0), 0)
+                            ELSE 0
+                          END) AS requested_quantity
+               FROM customer_order_activity
+               WHERE event_type IN ('item_requested', 'item_quantity_changed')
+                 AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                 AND item_name IS NOT NULL
+               GROUP BY item_name ORDER BY requested_quantity DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        item_interest = {
+            row["item_name"]: {
+                **purchased_items.get(row["item_name"], {}),
+                "item_name": row["item_name"],
+                "requested_quantity": int(row["requested_quantity"]),
+                "searched_sessions": searched_items.get(row["item_name"], 0),
+                "purchased_quantity": purchased_items.get(row["item_name"], {}).get("purchased_quantity", 0),
+                "sales_value": purchased_items.get(row["item_name"], {}).get("sales_value", 0.0),
+            }
+            for row in cursor.fetchall()
+        }
+        for item_name, purchased in purchased_items.items():
+            item_interest.setdefault(
+                item_name,
+                {
+                    "item_name": item_name,
+                    "requested_quantity": 0,
+                    "searched_sessions": searched_items.get(item_name, 0),
+                    **purchased,
+                },
+            )
+        for item_name, searched_sessions in searched_items.items():
+            item_interest.setdefault(
+                item_name,
+                {
+                    "item_name": item_name,
+                    "requested_quantity": 0,
+                    "searched_sessions": searched_sessions,
+                    "purchased_quantity": 0,
+                    "sales_value": 0.0,
+                },
+            )
+        top_items = sorted(
+            item_interest.values(),
+            key=lambda item: (
+                max(item["searched_sessions"], item["requested_quantity"], item["purchased_quantity"]),
+                item["searched_sessions"] + item["requested_quantity"] + item["purchased_quantity"],
+            ),
+            reverse=True,
+        )[:10]
+
+        cursor.execute(
+            """SELECT item_name,
+                      SUM(CASE
+                            WHEN event_type = 'item_removed' THEN COALESCE(quantity, 0)
+                            WHEN event_type = 'item_quantity_changed'
+                              THEN GREATEST(COALESCE(previous_quantity, 0) - COALESCE(quantity, 0), 0)
+                            ELSE 0
+                          END) AS removed_quantity
+               FROM customer_order_activity
+               WHERE event_type IN ('item_removed', 'item_quantity_changed')
+                 AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                 AND item_name IS NOT NULL
+               GROUP BY item_name
+               HAVING SUM(CASE
+                            WHEN event_type = 'item_removed' THEN COALESCE(quantity, 0)
+                            WHEN event_type = 'item_quantity_changed'
+                              THEN GREATEST(COALESCE(previous_quantity, 0) - COALESCE(quantity, 0), 0)
+                            ELSE 0
+                          END) > 0
+               ORDER BY removed_quantity DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        removed_items = [
+            {"item_name": row["item_name"], "quantity": int(row["removed_quantity"])}
+            for row in cursor.fetchall()
+        ]
+
+        cursor.execute(
+            """SELECT item_name,
+                      COUNT(DISTINCT session_id) AS request_count,
+                      COUNT(DISTINCT session_id) FILTER (WHERE event_type = 'item_unavailable') AS unavailable_count,
+                      COUNT(DISTINCT session_id) FILTER (WHERE event_type = 'item_unmatched') AS unmatched_count,
+                      COUNT(DISTINCT session_id) FILTER (WHERE event_type = 'item_skipped') AS skipped_count
+               FROM customer_order_activity
+               WHERE event_type IN ('item_unavailable', 'item_unmatched', 'item_skipped')
+                 AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                 AND item_name IS NOT NULL
+               GROUP BY item_name
+               ORDER BY request_count DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        unfulfilled_items = [
+            {
+                "item_name": row["item_name"],
+                "request_count": int(row["request_count"]),
+                "unavailable_count": int(row["unavailable_count"]),
+                "unmatched_count": int(row["unmatched_count"]),
+                "skipped_count": int(row["skipped_count"]),
+            }
+            for row in cursor.fetchall()
+        ]
+
+        cursor.execute(
+            """WITH cohort AS (
+                   SELECT session_id, MIN(created_at) AS started_at
+                   FROM customer_order_activity
+                   WHERE event_type = 'session_started'
+                     AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                   GROUP BY session_id
+               ), session_activity AS (
+                   SELECT cohort.session_id,
+                          BOOL_OR(activity.event_type = 'item_added') AS added_item,
+                          BOOL_OR(activity.event_type = 'checkout_started') AS started_checkout,
+                          BOOL_OR(activity.event_type = 'bill_completed') AS completed,
+                          MAX(activity.created_at) AS last_activity
+                   FROM cohort
+                   JOIN customer_order_activity AS activity USING (session_id)
+                   GROUP BY cohort.session_id
+               )
+               SELECT COUNT(*) AS started,
+                      COUNT(*) FILTER (WHERE added_item) AS added_item,
+                      COUNT(*) FILTER (WHERE started_checkout) AS checkout_started,
+                      COUNT(*) FILTER (WHERE completed) AS completed,
+                      COUNT(*) FILTER (
+                          WHERE NOT completed
+                            AND last_activity <= NOW() - INTERVAL '30 minutes'
+                      ) AS abandoned
+               FROM session_activity""",
+            (from_date, to_date),
+        )
+        funnel = {key: int(value) for key, value in cursor.fetchone().items()}
+
+        cursor.execute(
+            """SELECT channel, COUNT(DISTINCT session_id) AS sessions
+               FROM customer_order_activity
+               WHERE event_type = 'order_mode_selected'
+                 AND created_at >= %s AND created_at < %s + INTERVAL '1 day'
+                 AND channel IS NOT NULL
+               GROUP BY channel ORDER BY sessions DESC""",
+            (from_date, to_date),
+        )
+        channels = [
+            {"channel": row["channel"], "sessions": int(row["sessions"])}
+            for row in cursor.fetchall()
+        ]
+
+        cursor.execute(
+            """SELECT customer_details.id AS customer_id, customer_details.name,
+                      COUNT(*) AS order_count,
+                      COALESCE(SUM(purchase_orders.grand_total), 0) AS total_spent
+               FROM purchase_orders
+               JOIN customer_details ON customer_details.id = purchase_orders.customer_id
+               WHERE purchase_orders.purchase_date >= %s AND purchase_orders.purchase_date <= %s
+                 AND purchase_orders.status IN ('FINALIZED', 'EDITED')
+               GROUP BY customer_details.id, customer_details.name
+               HAVING COUNT(*) > 1
+               ORDER BY order_count DESC, total_spent DESC LIMIT 10""",
+            (from_date, to_date),
+        )
+        repeat_customers = [
+            {
+                "customer_id": row["customer_id"],
+                "name": row["name"],
+                "order_count": int(row["order_count"]),
+                "total_spent": float(row["total_spent"]),
+            }
+            for row in cursor.fetchall()
+        ]
+
+        return {
+            "summary": {
+                "order_count": int(totals["order_count"]),
+                "revenue": float(totals["revenue"]),
+                "gst_collected": float(totals["gst_collected"]),
+                "average_order_value": (
+                    float(totals["revenue"]) / int(totals["order_count"])
+                    if totals["order_count"] else 0.0
+                ),
+            },
+            "daily_sales": daily_sales,
+            "top_items": top_items,
+            "removed_items": removed_items,
+            "unfulfilled_items": unfulfilled_items,
+            "funnel": funnel,
+            "channels": channels,
+            "repeat_customers": repeat_customers,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Unable to load sales report: {e}")
+
+@app.get("/admin/reports/owner")
+def get_owner_report(
+    from_date: date,
+    to_date: date,
+    role: str = Header(..., alias="X-Admin-Role"),
+    password: str = Header(..., alias="X-Admin-Password"),
+    db=Depends(get_db),
+):
+    authorize_stock_operator(role, password)
+    if from_date > to_date:
+        raise HTTPException(status_code=400, detail="Start date must be on or before end date.")
+
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """SELECT i.item_name, SUM(i.quantity) AS quantity, SUM(i.line_total) AS sales
+               FROM purchase_order_items i JOIN purchase_orders o USING (bill_number)
+               WHERE o.purchase_date BETWEEN %s AND %s AND o.status IN ('FINALIZED', 'EDITED')
+               GROUP BY i.item_name ORDER BY quantity DESC, i.item_name""",
+            (from_date, to_date),
+        )
+        items = [
+            {"name": row["item_name"], "quantity": int(row["quantity"]), "sales": float(row["sales"])}
+            for row in cursor.fetchall()
+        ]
+        cursor.execute(
+            """SELECT o.customer_id, COALESCE(c.name, o.customer_id) AS name,
+                      COUNT(*) AS bills, SUM(o.grand_total) AS sales
+               FROM purchase_orders o LEFT JOIN customer_details c ON c.id = o.customer_id
+               WHERE o.purchase_date BETWEEN %s AND %s AND o.status IN ('FINALIZED', 'EDITED')
+               GROUP BY o.customer_id, c.name ORDER BY bills DESC, sales DESC, o.customer_id""",
+            (from_date, to_date),
+        )
+        customers = [
+            {"id": row["customer_id"], "name": row["name"], "bills": int(row["bills"]), "sales": float(row["sales"])}
+            for row in cursor.fetchall()
+        ]
+        cursor.execute(
+            """SELECT months.month::date AS month, COUNT(o.bill_number) AS bills,
+                      COALESCE(SUM(o.grand_total), 0) AS sales
+               FROM GENERATE_SERIES(DATE_TRUNC('month', %s::date),
+                   DATE_TRUNC('month', %s::date), INTERVAL '1 month') AS months(month)
+               LEFT JOIN purchase_orders o
+                 ON DATE_TRUNC('month', o.purchase_date) = months.month
+                AND o.purchase_date BETWEEN %s AND %s AND o.status IN ('FINALIZED', 'EDITED')
+               GROUP BY months.month ORDER BY months.month""",
+            (from_date, to_date, from_date, to_date),
+        )
+        months = [
+            {"month": row["month"].isoformat(), "bills": int(row["bills"]), "sales": float(row["sales"])}
+            for row in cursor.fetchall()
+        ]
+        cursor.execute(
+            """SELECT COUNT(*) AS total_lines,
+                      COUNT(*) FILTER (WHERE stock.matches = 1 AND stock.cost > 0) AS covered_lines,
+                      COALESCE(SUM(i.quantity * i.unit_price)
+                          FILTER (WHERE stock.matches = 1 AND stock.cost > 0), 0) AS covered_sales,
+                      COALESCE(SUM(i.quantity * stock.cost)
+                          FILTER (WHERE stock.matches = 1 AND stock.cost > 0), 0) AS estimated_cost
+               FROM purchase_order_items i JOIN purchase_orders o USING (bill_number)
+               LEFT JOIN LATERAL (
+                   SELECT COUNT(*) AS matches,
+                          MAX((to_jsonb(s)->>'cost_price')::numeric) AS cost
+                   FROM godown_stock s WHERE s.item = i.item_name
+               ) stock ON TRUE
+               WHERE o.purchase_date BETWEEN %s AND %s AND o.status IN ('FINALIZED', 'EDITED')""",
+            (from_date, to_date),
+        )
+        profit = cursor.fetchone()
+        covered = int(profit["covered_lines"])
+        return {
+            "items": items,
+            "customers": customers,
+            "months": months,
+            "profit": {
+                "total_lines": int(profit["total_lines"]),
+                "covered_lines": covered,
+                "covered_sales": float(profit["covered_sales"]),
+                "estimated_cost": float(profit["estimated_cost"]),
+                "estimated_gross_profit": (
+                    float(profit["covered_sales"] - profit["estimated_cost"]) if covered else None
+                ),
+            },
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Unable to load owner report: {e}")
+
 
 @app.get("/admin/audit-logs")
 def get_audit_logs(db=Depends(get_db)):

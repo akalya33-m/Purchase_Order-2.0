@@ -64,6 +64,29 @@
         <h3>Step 2: Upload Order Slip</h3>
         <span class="badge">Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})</span>
       </div>
+      <div class="order-mode">
+        <h4>How would you like to add your items?</h4>
+        <div class="toggle-group">
+          <button
+            type="button"
+            :class="{ active: orderMode === 'ocr' }"
+            @click="orderMode = 'ocr'"
+          >
+            With OCR
+          </button>
+          <button
+            type="button"
+            :class="{ active: orderMode === 'manual' }"
+            @click="startManualSelection"
+            :disabled="loading"
+          >
+            Without OCR
+          </button>
+        </div>
+        <p v-if="orderMode === 'manual'" class="mode-help">
+          Search the catalog, add the items you want, and choose their quantities.
+        </p>
+      </div>
       <div v-if="customerAddresses.length" class="form-section">
         <label for="delivery-address">Invoice delivery address:</label>
         <select id="delivery-address" v-model="selectedAddress">
@@ -95,8 +118,8 @@
           <tbody>
             <tr v-for="(item, idx) in matchingResultRows" :key="item.rowKey || idx">
               <td>{{ item.extracted_name }}</td>
-              <td>{{ item.rowType === 'not-parsed' ? '—' : item.requested_qty }}</td>
-              <td>{{ item.status === 'MATCHED' ? 'MATCHED' : 'UNMATCHED' }}</td>
+              <td>{{ item.rowType === 'not-parsed' ? '—' : (item.status === 'QUANTITY_REQUIRED' ? 'Required' : item.requested_qty) }}</td>
+              <td>{{ item.status === 'MATCHED' ? 'MATCHED' : (item.status === 'QUANTITY_REQUIRED' ? 'QUANTITY REQUIRED' : 'UNMATCHED') }}</td>
               <td>{{ item.godown_item || (item.rowType === 'not-parsed' ? '—' : 'Needs human decision') }}</td>
               <td>
                 <details v-if="item.rowType === 'not-parsed'" class="matching-details">
@@ -145,6 +168,21 @@
           </p>
           <p class="reason-text">Reason: {{ unresolvedReason(item) }}</p>
 
+          <div v-if="item.status === 'QUANTITY_REQUIRED'" class="quantity-review">
+            <label>
+              Quantity
+              <input
+                type="number"
+                min="1"
+                :max="item.available_qty || undefined"
+                v-model.number="item.enteredQuantity"
+              />
+            </label>
+            <button class="btn-success" @click="confirmMissingQuantity(item, idx)">
+              Continue with Quantity
+            </button>
+          </div>
+
           <div class="resolution-actions">
             <button class="btn-primary" @click="item.showSearch = !item.showSearch">Replace Item</button>
             <button class="btn-warning" @click="skipItem(idx)">Skip Item</button>
@@ -155,6 +193,7 @@
               class="replacement-search-input"
               placeholder="Search by item spelling..."
               autocomplete="off"
+              @focus="refreshCatalog"
             />
             <div v-if="item.searchText && replacementCandidates(item).length" class="catalog-results">
               <button
@@ -174,7 +213,7 @@
 
       <div v-if="matchingResultRows.length > 0 && unresolvedItems.length === 0" class="next-bar">
         <span>All extracted items were matched automatically.</span>
-        <button class="btn-success" @click="step = 3">Next: Review Billing</button>
+        <button class="btn-success" @click="enterCheckout">Next: Review Billing</button>
       </div>
     </div>
 
@@ -183,7 +222,7 @@
       <h3>Step 3: Pre-Billing Review & Stock Synchronization</h3>
       <div class="catalog-search">
         <label for="catalog-search">Add an item from the catalog</label>
-        <input id="catalog-search" v-model="catalogSearch" placeholder="Search items by name" autocomplete="off" />
+        <input id="catalog-search" v-model="catalogSearch" placeholder="Search items by name" autocomplete="off" @focus="refreshCatalog" @change="recordCatalogSearch" />
         <div v-if="catalogSearch.trim()" class="catalog-results">
           <p v-if="filteredCatalog.length === 0">No matching items in available stock.</p>
           <div v-for="stockItem in filteredCatalog" :key="stockItem.id" class="catalog-result">
@@ -235,6 +274,7 @@ export default {
     return {
       step: 1,
       customerType: 'existing',
+      orderMode: 'ocr',
       existingId: '',
       existingName: '',
       showProfileEditor: false,
@@ -243,11 +283,13 @@ export default {
       verifiedCustomer: null,
       selectedAddress: '',
       catalogSearch: '',
+      lastReportedSearch: '',
       error: null,
       selectedFile: null,
       loading: false,
       scanGuardId: null,
       cart: [],
+      orderSessionId: null,
       extractedItems: [],
       recognizedLines: [],
       ocrMetrics: null,
@@ -277,7 +319,7 @@ export default {
       if (!this.recognizedLines.length) return this.extractedItems;
       let itemIndex = 0;
       const rows = this.recognizedLines.map((line, lineIndex) => {
-        if (line.is_item_candidate) {
+        if (line.is_item_candidate || line.quantity_pending) {
           return this.extractedItems[itemIndex++] || null;
         }
         return {
@@ -311,6 +353,62 @@ export default {
         throw new Error(text || `Request failed with status ${res.status}`);
       }
     },
+    createOrderSessionId() {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
+      }
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
+        const random = Math.random() * 16 | 0;
+        return (char === 'x' ? random : (random & 0x3 | 0x8)).toString(16);
+      });
+    },
+    startOrderSession() {
+      this.orderSessionId = this.createOrderSessionId();
+      this.lastReportedSearch = '';
+      this.recordOrderActivity('session_started');
+    },
+    recordOrderActivity(eventType, details = {}) {
+      if (!this.orderSessionId) return;
+      fetch('/api/customer/order-activity', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: this.orderSessionId,
+          customer_id: this.verifiedCustomer && this.verifiedCustomer.id,
+          event_type: eventType,
+          ...details
+        })
+      }).then(async res => {
+        if (!res.ok) {
+          const data = await this.readResponse(res);
+          throw new Error(data.detail || `Activity tracking failed (${res.status}).`);
+        }
+      }).catch(err => console.warn('Order activity was not recorded:', err));
+    },
+    recordItemAdded(row) {
+      this.recordOrderActivity('item_requested', {
+        item_name: row.item_name,
+        quantity: this.normalizeQuantity(row.quantity)
+      });
+      this.recordOrderActivity('item_added', {
+        item_name: row.item_name,
+        quantity: this.normalizeQuantity(row.quantity)
+      });
+    },
+    enterCheckout() {
+      this.step = 3;
+      this.recordOrderActivity('checkout_started', { channel: this.orderMode });
+    },
+    recordCatalogSearch() {
+      const searchTerm = this.catalogSearch.trim();
+      const normalizedTerm = searchTerm.toLocaleLowerCase();
+      if (!searchTerm || normalizedTerm === this.lastReportedSearch) return;
+      this.lastReportedSearch = normalizedTerm;
+      this.recordOrderActivity('item_searched', {
+        item_name: searchTerm.slice(0, 200),
+        channel: 'manual'
+      });
+    },
     async handleVerifyExisting() {
       if (!this.existingId.trim() || !this.existingName.trim()) return this.error = "Please enter your Customer ID and name.";
       this.error = null;
@@ -326,6 +424,7 @@ export default {
 
         this.verifiedCustomer = data.customer;
         this.selectedAddress = data.customer.address || data.customer.address2 || '';
+        this.startOrderSession();
         this.step = 2;
       } catch (err) {
         this.error = err.message;
@@ -408,17 +507,50 @@ export default {
           : (data.message || `Customer profile found. Your Customer ID is: ${data.customer.id}`));
         this.verifiedCustomer = data.customer;
         this.selectedAddress = data.customer.address || data.customer.address2 || '';
+        this.startOrderSession();
         this.step = 2;
       } catch (err) {
         this.error = err.message;
       }
     },
+    sellableStock(data) {
+      return (Array.isArray(data) ? data : []).filter(item => Number(item.quantity) > 0 && Number(item.price) > 0);
+    },
+    // Re-read godown stock so items added from supplier bills appear in search without a page reload.
+    async refreshCatalog() {
+      try {
+        const res = await fetch('/api/admin/stock');
+        if (res.ok) this.godownCatalog = this.sellableStock(await res.json());
+      } catch {
+        // keep the last loaded catalog
+      }
+    },
     onFileSelected(e) { this.selectedFile = e.target.files[0]; },
+    async startManualSelection() {
+      this.orderMode = 'manual';
+      this.recordOrderActivity('order_mode_selected', { channel: 'manual' });
+      this.loading = true;
+      this.error = null;
+      try {
+        const res = await fetch('/api/admin/stock');
+        const data = await this.readResponse(res);
+        if (!res.ok) throw new Error(data.detail || 'Unable to load the item catalog.');
+        this.godownCatalog = this.sellableStock(data);
+        this.enterCheckout();
+      } catch (err) {
+        this.orderMode = 'ocr';
+        this.error = err.message || 'Unable to load the item catalog.';
+      } finally {
+        this.loading = false;
+      }
+    },
     async scanSlip() {
       if (!this.selectedFile) {
         this.error = 'Please choose an image file before scanning.';
         return;
       }
+      this.orderMode = 'ocr';
+      this.recordOrderActivity('order_mode_selected', { channel: 'ocr' });
       this.loading = true;
       this.error = null;
       if (this.scanGuardId) clearTimeout(this.scanGuardId);
@@ -456,12 +588,30 @@ export default {
             gst_percentage: i.gst_percentage,
             original_qty: this.normalizeQuantity(i.requested_qty)
           }));
+        this.extractedItems.forEach(item => {
+          const itemName = item.godown_item || item.extracted_name;
+          if (!itemName) return;
+          const quantity = Number(item.requested_qty) > 0
+            ? this.normalizeQuantity(item.requested_qty)
+            : null;
+          this.recordOrderActivity('item_requested', { item_name: itemName, quantity });
+          if (item.status === 'MATCHED') {
+            this.recordOrderActivity('item_added', { item_name: itemName, quantity });
+          } else if (item.status === 'UNRESOLVED') {
+            const isUnavailable = Number(item.available_qty) <= 0
+              || /out of stock|insufficient stock/i.test(item.reason || '');
+            this.recordOrderActivity(isUnavailable ? 'item_unavailable' : 'item_unmatched', {
+              item_name: itemName,
+              quantity
+            });
+          }
+        });
         
         const unresolvedMatchedRows = this.extractedItems
-          .filter(i => i.status === 'UNRESOLVED')
-          .map(i => ({ ...i, rowType: 'parsed-unresolved', showSearch: false, searchText: '' }));
+          .filter(i => ['UNRESOLVED', 'QUANTITY_REQUIRED'].includes(i.status))
+          .map(i => ({ ...i, rowType: 'parsed-unresolved', showSearch: false, searchText: '', enteredQuantity: null }));
         const unresolvedUnparsedRows = (this.recognizedLines || [])
-          .filter(line => !line.is_item_candidate)
+          .filter(line => !line.is_item_candidate && !line.quantity_pending)
           .map((line, idx) => ({
             rowType: 'not-parsed',
             rowKey: `not-parsed-${idx}`,
@@ -491,6 +641,28 @@ export default {
     },
     unresolvedReason(item) {
       return item.reason || item.parse_reason || item.groq_reasoning || item.groq_error || 'Needs manual review.';
+    },
+    confirmMissingQuantity(item, idx) {
+      const quantity = this.normalizeQuantity(item.enteredQuantity);
+      if (!item.godown_item || quantity < 1) {
+        this.error = 'Enter a valid quantity before continuing.';
+        return;
+      }
+      if (item.available_qty > 0 && quantity > item.available_qty) {
+        this.error = `Only ${item.available_qty} units of ${item.godown_item} are available.`;
+        return;
+      }
+      this.cart.push({
+        item_name: item.godown_item,
+        quantity,
+        unit_price: Number(item.unit_price),
+        gst_percentage: Number(item.gst_percentage),
+        original_qty: quantity
+      });
+      this.recordItemAdded(this.cart[this.cart.length - 1]);
+      this.unresolvedItems.splice(idx, 1);
+      this.error = null;
+      if (this.unresolvedItems.length === 0) this.enterCheckout();
     },
     replacementCandidates(item) {
       const q = (item.searchText || '').trim().toLocaleLowerCase();
@@ -524,12 +696,20 @@ export default {
         gst_percentage: parseFloat(g.gst_percentage),
         original_qty: replacementQty
       });
+      this.recordItemAdded(this.cart[this.cart.length - 1]);
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.step = 3;
+      if (this.unresolvedItems.length === 0) this.enterCheckout();
     },
     skipItem(idx) {
+      const item = this.unresolvedItems[idx];
+      if (item && item.extracted_name) {
+        this.recordOrderActivity('item_skipped', {
+          item_name: item.godown_item || item.extracted_name,
+          quantity: this.normalizeQuantity(item.requested_qty)
+        });
+      }
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.step = 3;
+      if (this.unresolvedItems.length === 0) this.enterCheckout();
     },
     addCatalogItem(stockItem) {
       const existingRow = this.cart.find(row => row.item_name.toLocaleLowerCase() === stockItem.item.toLocaleLowerCase());
@@ -548,11 +728,26 @@ export default {
           gst_percentage: Number(stockItem.gst_percentage),
           original_qty: 1
         });
+        this.recordItemAdded(this.cart[this.cart.length - 1]);
       }
       this.error = null;
     },
     onQuantityChange(row) {
+      const previousQuantity = this.normalizeQuantity(row.original_qty);
       row.quantity = this.normalizeQuantity(row.quantity);
+      if (row.quantity !== previousQuantity) {
+        if (row.quantity > previousQuantity) {
+          this.recordOrderActivity('item_requested', {
+            item_name: row.item_name,
+            quantity: row.quantity - previousQuantity
+          });
+        }
+        this.recordOrderActivity('item_quantity_changed', {
+          item_name: row.item_name,
+          previous_quantity: previousQuantity,
+          quantity: row.quantity
+        });
+      }
       this.editLogs.push({
         edit_stage: 'PRE_BILLING',
         item_name: row.item_name,
@@ -565,7 +760,16 @@ export default {
       const qty = this.normalizeQuantity(row.quantity);
       return (qty * row.unit_price * (1 + row.gst_percentage / 100)).toFixed(2);
     },
-    removeFromCart(idx) { this.cart.splice(idx, 1); },
+    removeFromCart(idx) {
+      const row = this.cart[idx];
+      if (row) {
+        this.recordOrderActivity('item_removed', {
+          item_name: row.item_name,
+          quantity: this.normalizeQuantity(row.quantity)
+        });
+      }
+      this.cart.splice(idx, 1);
+    },
     async finalizeInvoice() {
       if (!this.cart.length) {
         this.error = 'Add at least one item before generating the bill.';
@@ -583,7 +787,9 @@ export default {
         customer_id: this.verifiedCustomer.id,
         delivery_address: this.selectedAddress,
         items: normalizedItems,
-        edit_logs: this.editLogs
+        edit_logs: this.editLogs,
+        session_id: this.orderSessionId,
+        order_mode: this.orderMode
       };
 
       try {
@@ -599,7 +805,9 @@ export default {
           ? `Invoice #${data.bill_number} generated successfully! Receipt sent via email.`
           : `Invoice #${data.bill_number} generated successfully, but the receipt email could not be sent.`);
         this.step = 1;
+        this.orderMode = 'ocr';
         this.cart = [];
+        this.orderSessionId = null;
       } catch (err) {
         this.error = err.message;
       } finally {
