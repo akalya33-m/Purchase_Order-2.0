@@ -1,0 +1,39 @@
+databases:
+  - name: purchase-order-postgres
+    databaseName: purchase_order
+    user: purchase_order_app
+    plan: 0.5c-1g
+    region: singapore
+    diskSizeGB: 5
+
+services:
+  - type: web
+    name: purchase-order-api
+    runtime: python
+    plan: 1c-2g
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: python -m backend.migrate
+    startCommand: python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: purchase-order-postgres
+          property: connectionString
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: AUTHORIZED_PASSWORD
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: qwen/qwen3.8-27b
+      - key: SENDER_EMAIL
+        sync: false
+      - key: SENDER_PASSWORD
+        sync: false
+      - key: OWNER_EMAIL
+        sync: false

@@ -32,6 +32,7 @@ OUT_OF_STOCK = {"Marker Pen Black", "Correction Tape"}
 FONT_CANDIDATES = ["arial.ttf", "segoepr.ttf", "comic.ttf", "calibri.ttf", "times.ttf"]
 
 
+# Synthetic slip generation provides repeatable ground-truth inputs for OCR tests.
 def _font(size, rng):
     for _ in range(len(FONT_CANDIDATES)):
         name = rng.choice(FONT_CANDIDATES)
@@ -97,6 +98,7 @@ def score_pairs(pred, truth):
     return tp, len(pred) - tp, len(remaining)
 
 
+# Exercise the full OCR engine at multiple image-quality levels and report F1.
 def run_ocr(n=24, seed=7):
     from backend.ocr_engine import InvoiceOCREngine
 
@@ -147,6 +149,7 @@ def corrupt(name, rng):
     return "".join(chars)
 
 
+# Measure deterministic catalog matching without a database or remote LLM.
 def run_match(n=400, seed=11):
     from backend.matching_service import CandidateItem, HybridMatcher
 
@@ -171,6 +174,7 @@ def run_match(n=400, seed=11):
 
 
 if __name__ == "__main__":
+    # Keep both benchmarks runnable from one module with reproducible defaults.
     mode = sys.argv[1] if len(sys.argv) > 1 else "ocr"
     count = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else None
     if mode == "ocr":

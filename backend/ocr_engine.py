@@ -1,38 +1,32 @@
+"""Read order slips, extract item quantities, and persist confirmed bills."""
+
 import os
 import re
 from pathlib import Path
 import cv2
-import psycopg2
-from psycopg2.extras import RealDictCursor
 from datetime import date
 from collections import defaultdict
 from dotenv import find_dotenv, load_dotenv
 from paddleocr import PaddleOCR
+from backend.database import connect_database
 
+# Prefer the backend's local environment file; deployed services provide their
+# settings through environment variables and may not have a local .env file.
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 if ENV_PATH.exists():
     load_dotenv(dotenv_path=ENV_PATH)
 else:
     load_dotenv(find_dotenv())
 
-# ==========================================
-# 1. Database Connection & Helper Functions
-# ==========================================
+# Database access and billing helpers keep OCR output connected to the same
+# PostgreSQL data used by the API, so confirmed orders update shared inventory.
 
 def get_connection():
-    """Establishes a connection to PostgreSQL using variables from .env."""
-    db_pass = os.getenv("DB_PASS") or os.getenv("DB_PASSS") or os.getenv("DB_PASSWORD") or ""
-    return psycopg2.connect(
-        dbname=os.getenv("DB_NAME", "paddle_OCR"),
-        user=os.getenv("DB_USER", "postgres"),
-        password=db_pass,
-        host=os.getenv("DB_HOST", "127.0.0.1"),
-        port=os.getenv("DB_PORT", "5432"),
-        cursor_factory=RealDictCursor
-    )
+    """Open the shared PostgreSQL connection used by the application."""
+    return connect_database()
 
 def generate_bill_number(cursor):
-    """Generates an incremental bill invoice ID safely using existing purchase orders."""
+    """Choose the next invoice number from existing purchase-order numbers."""
     cursor.execute("""
         SELECT COALESCE(MAX(CAST(SUBSTRING(bill_number FROM 5) AS INTEGER)), 1000) + 1 AS next_id 
         FROM purchase_orders 
@@ -66,20 +60,23 @@ def consolidate_items(items):
 
 def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
     """
-    Validates inventory stock, calculates itemized totals and GST, 
-    records/edits purchase orders, adjusts godown stock, and logs audit edits.
+    Validate stock and atomically save a new or edited bill with its stock changes.
+
+    All database writes share one transaction so a failed order cannot leave
+    the bill, its line items, and inventory quantities out of sync.
     """
     conn = get_connection()
     cursor = conn.cursor()
     current_date = str(date.today())
 
     try:
-        # Step 0: Consolidate duplicates
+        # Merge repeated OCR rows first so each catalog item is validated and
+        # charged once using its total requested quantity.
         items = consolidate_items(items)
         calculated_items = []
         subtotal, total_gst = 0.0, 0.0
 
-        # Pre-validate items against stock
+        # Read current catalog prices/tax and validate before writing anything.
         for item in items:
             c_item = item['item_name']
             qty = item['quantity']
@@ -117,6 +114,8 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
         grand_total = round(subtotal + total_gst, 2)
 
         if existing_bill_num:
+            # Editing a bill adjusts stock only by the quantity difference,
+            # then replaces its stored lines and records an audit trail.
             bill_number = existing_bill_num
             cursor.execute("SELECT item_name, quantity FROM purchase_order_items WHERE bill_number = %s;", (bill_number,))
             old_items = {row['item_name']: row['quantity'] for row in cursor.fetchall()}
@@ -143,6 +142,8 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
             """, (subtotal, total_gst, grand_total, bill_number))
 
         else:
+            # A new bill consumes the requested stock and increments customer
+            # purchase metrics before its header and line items are stored.
             update_customer_metrics(cursor, customer_id, current_date)
             bill_number = generate_bill_number(cursor)
             
@@ -154,6 +155,7 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
                 VALUES (%s, %s, %s, %s, %s, %s, 'FINALIZED');
             """, (bill_number, customer_id, current_date, subtotal, total_gst, grand_total))
 
+        # Store a snapshot of the catalog prices and tax used for this bill.
         for ci in calculated_items:
             cursor.execute("""
                 INSERT INTO purchase_order_items (bill_number, item_name, quantity, unit_price, gst_percentage, gst_amount, line_total)
@@ -170,9 +172,8 @@ def commit_bill_and_deduct_stock(customer_id, items, existing_bill_num=None):
         cursor.close()
         conn.close()
 
-# ==========================================
-# 2. PaddleOCR Image Processing Engine
-# ==========================================
+# OCR extraction is isolated in this class: image variants improve recognition,
+# parsing turns text into item/quantity candidates, and consensus filters noise.
 
 class InvoiceOCREngine:
     def __init__(self):
@@ -190,7 +191,8 @@ class InvoiceOCREngine:
         self.extraction_percentage = 0.0
         self.confidence = 0.0
         self.recognized_lines = []
-        # Matches "Item Name - 2", "Item Name: 5", and "Item Name 10".
+        # These patterns support common handwritten/printed quantity formats
+        # while limiting parsed quantities to prevent totals becoming quantities.
         self.item_pattern = re.compile(
             r"^(?P<name>.+?\S)\s*[-→:=]?\s*(?P<quantity>\d{1,3})$"
         )
@@ -208,6 +210,7 @@ class InvoiceOCREngine:
 
     @classmethod
     def _parse_quantity_token(cls, text: str):
+        """Convert a plausible OCR token to a positive, bounded quantity."""
         token = str(text or "").strip()
         if not cls._QTY_TOKEN.fullmatch(token):
             return None
@@ -224,6 +227,7 @@ class InvoiceOCREngine:
 
     @classmethod
     def _line_is_same_row(cls, current_line, candidate):
+        """Group OCR boxes that overlap vertically into one visual text row."""
         top = min(item["y_center"] - item["height"] / 2 for item in current_line)
         bottom = max(item["y_center"] + item["height"] / 2 for item in current_line)
         candidate_top = candidate["y_center"] - candidate["height"] / 2
@@ -234,6 +238,7 @@ class InvoiceOCREngine:
         return overlap / min(line_height, candidate_height) >= 0.45
 
     def _generate_ocr_variants(self, image_path: str):
+        """Prepare differently enhanced copies so OCR can handle varied image quality."""
         image = cv2.imread(image_path)
         if image is None:
             raise ValueError(f"Unable to decode image at {image_path}")
@@ -287,9 +292,11 @@ class InvoiceOCREngine:
 
     @staticmethod
     def _line_text_confidence(line):
+        """Summarize OCR confidence for the boxes that make up a text line."""
         return round(sum(item["score"] for item in line) / len(line), 4) if line else 0.0
 
     def _extract_from_results(self, results):
+        """Group OCR boxes into rows and parse candidate item names and quantities."""
         extracted_boxes = []
         if not results or not results[0]:
             return [], 0.0, 0.0, []
@@ -331,6 +338,8 @@ class InvoiceOCREngine:
             sum(item["score"] for item in extracted_boxes) / len(extracted_boxes), 4
         ) if extracted_boxes else 0.0
 
+        # Keep every recognized row for review, including headers and rows whose
+        # quantities were unclear; only validated item candidates are billable.
         extracted_pairs = []
         recognized_lines = []
         for line in grouped_lines:
@@ -433,7 +442,7 @@ class InvoiceOCREngine:
 
     @staticmethod
     def _quantity_crop_variants(crop):
-        """Create color-agnostic variants for a row's quantity search area."""
+        """Enhance a right-side row crop for separate-column quantity recognition."""
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if len(crop.shape) == 3 else crop
         scale = min(4.0, 1200.0 / max(gray.shape[1], 1))
         if scale > 1.0:
@@ -462,6 +471,7 @@ class InvoiceOCREngine:
 
     @classmethod
     def _quantity_candidates(cls, results):
+        """Collect valid numeric tokens and their vertical positions from OCR output."""
         candidates = []
         if not results or not results[0]:
             return candidates
@@ -476,7 +486,7 @@ class InvoiceOCREngine:
         return candidates
 
     def _recover_row_quantities(self, image, recognized_lines):
-        """Recover quantities placed in a separate column from their item row."""
+        """Recover a missing quantity from the same visual row's separate quantity column."""
         recovered = []
         height, width = image.shape[:2]
         for line in recognized_lines:
@@ -537,8 +547,11 @@ class InvoiceOCREngine:
             })
         return recovered
 
+    # Geometry and text similarity are used together because OCR variants can
+    # split one printed row into fragments or recognize it more than once.
     @staticmethod
     def _same_physical_row(first, second):
+        """Return whether two OCR boxes occupy the same vertical row."""
         first_box = first["bounding_box"]
         second_box = second["bounding_box"]
         first_top, first_bottom = first_box[1], first_box[3]
@@ -550,6 +563,7 @@ class InvoiceOCREngine:
 
     @staticmethod
     def _same_item_text(first, second):
+        """Compare normalized item text while rejecting very short accidental matches."""
         from difflib import SequenceMatcher
 
         first_name = re.sub(r"[^a-z0-9]", "", str(first.get("item_name", "")).lower())
@@ -566,6 +580,7 @@ class InvoiceOCREngine:
 
     @classmethod
     def _deduplicate_recognized_lines(cls, lines):
+        """Collapse repeated readings and flag same-row quantity disagreements."""
         deduplicated = []
         for line in lines:
             if not line.get("item_name"):
@@ -628,6 +643,7 @@ class InvoiceOCREngine:
 
     @classmethod
     def _resolve_extracted_row_conflicts(cls, pairs, recognized_lines):
+        """Remove conflicting bill candidates and flag their source rows for review."""
         resolved = []
         conflict_rows = []
         for pair in sorted(pairs, key=lambda item: item["bounding_box"][1]):
@@ -727,6 +743,7 @@ class InvoiceOCREngine:
 
     @staticmethod
     def _result_quality(recognized_lines):
+        """Rank OCR passes by quantity certainty and usable item-row evidence."""
         item_lines = [
             line for line in recognized_lines if line.get("is_item_candidate")
         ]
@@ -751,7 +768,7 @@ class InvoiceOCREngine:
 
     @staticmethod
     def _merge_variant_pairs(all_pairs):
-        """Recover rows the best variant missed, but only when at least two variants agree on name and quantity."""
+        """Merge cross-pass rows, requiring agreement unless one pass is highly confident."""
         from difflib import SequenceMatcher
 
         def key(name):
@@ -852,9 +869,8 @@ class InvoiceOCREngine:
         merged.sort(key=lambda p: p["bounding_box"][1])
         return merged
 
-# ==========================================
-# 3. Execution Main Pipeline
-# ==========================================
+# Manual smoke test for local development. If the sample image exists, this
+# runs OCR and commits a real bill to the database selected by the environment.
 
 if __name__ == "__main__":
     import json

@@ -2,6 +2,7 @@
   <div class="card-glass">
     <div v-if="!accessGranted" class="modal-overlay">
       <div class="modal-card">
+        <button type="button" class="modal-close" aria-label="Close admin access" @click="closeAccess">×</button>
         <h4>🔐 Access Admin Panel</h4>
         <p>Select role and enter password to continue.</p>
         <select v-model="entryRole" class="modal-input">
@@ -329,7 +330,9 @@
 <script>
 import SupplierBillPanel from './SupplierBillPanel.vue'
 import OwnerSalesDashboard from './OwnerSalesDashboard.vue'
+import { apiFetch } from '../api.js'
 
+// Report filters start with a useful date range so the dashboard is ready on entry.
 function todayDate() {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -350,6 +353,7 @@ export default {
       if (!isActive) this.lockAccess();
     }
   },
+  // This state holds the admin session, editable inventory/customer forms, and report data.
   data() {
     return {
       activeTab: 'stock',
@@ -372,6 +376,7 @@ export default {
       newItem: { item: '', quantity: 0, price: 0, gst_percentage: 18.0 },
       custForm: { id: '', name: '', email: '', gst_number: '', address: '', address2: '' },
       accessGranted: false,
+      accessRequestId: 0,
       entryRole: 'admin',
       entryPassword: '',
       entryError: null,
@@ -382,6 +387,7 @@ export default {
   mounted() {
     this.accessGranted = false;
   },
+  // Chart maxima keep related bars comparable within each report section.
   computed: {
     maxDailyRevenue() {
       return Math.max(0, ...((this.salesReport && this.salesReport.daily_sales) || []).map(row => Number(row.revenue) || 0));
@@ -408,11 +414,17 @@ export default {
     }
   },
   methods: {
+    // Locking clears credentials but preserves in-progress form drafts.
     lockAccess() {
+      this.accessRequestId++;
       this.accessGranted = false;
       this.entryPassword = '';
       this.entryError = null;
       this.sessionPassword = '';
+    },
+    closeAccess() {
+      this.lockAccess();
+      this.$emit('close');
     },
     async verifyEntryAccess() {
       if (!this.entryPassword) {
@@ -420,33 +432,41 @@ export default {
         return;
       }
       this.entryError = null;
+      const requestId = this.accessRequestId;
       try {
-        const res = await fetch('/api/admin/auth/verify', {
+        const res = await apiFetch('/api/admin/auth/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role: this.entryRole, password: this.entryPassword })
         });
         const data = await res.json();
+        if (requestId !== this.accessRequestId) return;
         if (!res.ok) throw new Error(data.detail || "Access denied.");
         this.accessGranted = true;
         this.sessionRole = this.entryRole;
         this.sessionPassword = this.entryPassword;
         this.loadAdminData();
       } catch (err) {
+        if (requestId !== this.accessRequestId) return;
         this.entryError = err.message;
       }
     },
     async loadAdminData() {
       try {
-        const resS = await fetch('/api/admin/stock');
+        const adminHeaders = {
+          'X-Admin-Role': this.sessionRole,
+          'X-Admin-Password': this.sessionPassword
+        };
+        const resS = await apiFetch('/api/admin/stock', { headers: adminHeaders });
         if (resS.ok) this.stock = await resS.json();
 
-        const resA = await fetch('/api/admin/audit-logs');
+        const resA = await apiFetch('/api/admin/audit-logs', { headers: adminHeaders });
         if (resA.ok) this.audit = await resA.json();
       } catch (err) {
         console.error("Failed to load admin data:", err);
       }
     },
+    // Report helpers validate the range and prepare the dashboard's chart inputs.
     openSalesReport() {
       this.activeTab = 'reports';
       this.loadSalesReport();
@@ -477,7 +497,7 @@ export default {
           from_date: this.reportStartDate,
           to_date: this.reportEndDate
         });
-        const res = await fetch(`/api/admin/reports/sales?${params.toString()}`, {
+        const res = await apiFetch(`/api/admin/reports/sales?${params.toString()}`, {
           headers: {
             'X-Admin-Role': this.sessionRole,
             'X-Admin-Password': this.sessionPassword
@@ -497,7 +517,7 @@ export default {
         let res;
         if (actionType === 'add') {
           if (!this.newItem.item) throw new Error("Item name cannot be empty.");
-          res = await fetch('/api/admin/stock/add', {
+          res = await apiFetch('/api/admin/stock/add', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -510,7 +530,7 @@ export default {
             })
           });
         } else if (actionType === 'update') {
-          res = await fetch('/api/admin/stock/update', {
+          res = await apiFetch('/api/admin/stock/update', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -523,7 +543,7 @@ export default {
             })
           });
         } else if (actionType === 'delete') {
-          res = await fetch('/api/admin/stock/delete', {
+          res = await apiFetch('/api/admin/stock/delete', {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -547,6 +567,7 @@ export default {
         alert(err.message);
       }
     },
+    // Save customer records through authenticated routes and reset only after success.
     async registerCustomer() {
       if (!this.custForm.id || !this.custForm.name || !this.custForm.email) {
         alert("ID, Name, and Email are required fields.");
@@ -554,10 +575,16 @@ export default {
       }
 
       try {
-        const res = await fetch('/api/admin/customer/register', {
+        const res = await apiFetch('/api/admin/customer/register', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(this.custForm)
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Role': this.sessionRole,
+            'X-Admin-Password': this.sessionPassword
+          },
+          body: JSON.stringify({
+            ...this.custForm,
+          })
         });
 
         const data = await res.json();
@@ -574,6 +601,7 @@ export default {
 </script>
 
 <style scoped>
+/* Tab navigation, forms, and shared admin content containers. */
 .tab-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 12px; }
 .tab-bar button { background: transparent; color: #94a3b8; border: 1px solid rgba(255,255,255,0.1); padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; transition: all 0.2s; }
 .tab-bar button.active { background: #2563eb; color: #fff; border-color: #3b82f6; box-shadow: 0 4px 12px rgba(37,99,235,0.2); }
@@ -588,6 +616,7 @@ export default {
 .form-group input, .form-group textarea { padding: 10px; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #fff; }
 .form-group textarea { min-height: 80px; resize: vertical; }
 
+/* Inventory and audit tables use compact controls to fit dense records. */
 .styled-table { width: 100%; border-collapse: collapse; margin-top: 10px; }
 .styled-table th, .styled-table td { padding: 12px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: left; }
 .styled-table th { color: #94a3b8; font-size: 0.85rem; font-weight: 600; }
@@ -600,9 +629,12 @@ export default {
 .btn-success { background: #16a34a; color: #fff; padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
 .btn-danger { background: #dc2626; color: #fff; padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
 
-/* Authentication Modal */
+/* Authentication modal and the date-filtered sales report visualizations. */
 .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 999; }
-.modal-card { background: #1e293b; padding: 24px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+.modal-card { position: relative; background: #1e293b; padding: 24px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+.modal-close { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid #e6deef; border-radius: 10px; background: #f7f4fb; color: #594f6b; font-size: 23px; line-height: 1; cursor: pointer; }
+.modal-close:hover { background: #eee8f8; color: #392b59; }
+.modal-card h4 { padding-right: 35px; }
 .modal-card h4 { margin-bottom: 8px; font-size: 1.1rem; }
 .modal-card p { font-size: 0.85rem; color: #94a3b8; }
 .modal-input { width: 100%; padding: 10px; margin: 16px 0; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; color: #fff; }

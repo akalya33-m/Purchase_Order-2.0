@@ -20,6 +20,8 @@ MAX_QUANTITY = 1_000_000
 SIMILAR_MATCH_THRESHOLD = 0.88
 MIN_QUANTITY_OCR_CONFIDENCE = 0.85
 
+# These vocabularies and patterns distinguish table columns, invoice metadata,
+# and summary rows from the item rows that may change inventory.
 _HEADER_NAME = ("item", "description", "particulars", "product", "goods", "name")
 _HEADER_QTY = ("qty", "quantity", "nos", "pcs")
 _HEADER_PRICE = ("rate", "price", "cost", "mrp")
@@ -50,6 +52,8 @@ _QTY_LOOSE = re.compile(r"^(\d[\d,]*(?:\.\d+)?)\s*(?:[A-Za-z]{1,8}\.?)?$")
 
 @dataclass
 class OcrCell:
+    """One OCR text box with its position, used to reconstruct table rows."""
+
     text: str
     x0: float
     x1: float
@@ -72,6 +76,8 @@ class OcrCell:
 
 @dataclass
 class ParsedBill:
+    """Parsed invoice header, candidate rows, and warnings for the review UI."""
+
     supplier_name: str = ""
     invoice_number: str = ""
     bill_date: Optional[str] = None
@@ -100,6 +106,7 @@ def _parse_quantity(text: str) -> Optional[float]:
 
 
 def group_rows(cells: List[OcrCell]) -> List[List[OcrCell]]:
+    """Group positioned OCR boxes into horizontal lines and sort each line left to right."""
     rows: List[List[OcrCell]] = []
     for cell in sorted(cells, key=lambda c: c.yc):
         if rows:
@@ -120,6 +127,7 @@ def _row_text(row: List[OcrCell]) -> str:
 
 
 def _classify_header(text: str) -> Optional[str]:
+    """Map a column heading to the semantic field used by the row parser."""
     lowered = str(text or "").strip().lower()
     if not lowered:
         return None
@@ -143,6 +151,7 @@ def _classify_header(text: str) -> Optional[str]:
 
 
 def _find_header(rows: List[List[OcrCell]]):
+    """Find a row that identifies both the item-name and quantity columns."""
     for index, row in enumerate(rows):
         kinds = [(cell, _classify_header(cell.text)) for cell in row]
         found = {kind for _, kind in kinds if kind}
@@ -152,6 +161,7 @@ def _find_header(rows: List[List[OcrCell]]):
 
 
 def _column_for(cell: OcrCell, header_cells: List[OcrCell]) -> int:
+    """Assign a text cell to the nearest column using header boundaries."""
     for index in range(len(header_cells) - 1):
         boundary = (header_cells[index].x1 + header_cells[index + 1].x0) / 2
         if cell.xc <= boundary:
@@ -160,6 +170,7 @@ def _column_for(cell: OcrCell, header_cells: List[OcrCell]) -> int:
 
 
 def _extract_metadata(rows: List[List[OcrCell]], parsed: ParsedBill) -> None:
+    """Read invoice number, date, and supplier name from non-table text rows."""
     for row in rows:
         text = _row_text(row)
         if not parsed.invoice_number:
@@ -204,6 +215,7 @@ def _parse_gst_percentage(cells: List[OcrCell]) -> Optional[float]:
 
 
 def _parse_with_header(rows, header_index, header_kinds, parsed: ParsedBill) -> None:
+    """Parse rows using detected column positions and retain uncertain values as warnings."""
     header_cells = [cell for cell, _ in header_kinds]
     kinds = [kind or "other" for _, kind in header_kinds]
     previous = None
@@ -270,6 +282,7 @@ def _parse_with_header(rows, header_index, header_kinds, parsed: ParsedBill) -> 
 
 
 def _parse_without_header(rows, parsed: ParsedBill) -> None:
+    """Conservatively infer columns from amount arithmetic when headings are absent."""
     parsed.warnings.append("No table header found; columns were guessed. Review every row carefully.")
     for row in rows:
         text = _row_text(row)
@@ -317,6 +330,7 @@ def _parse_without_header(rows, parsed: ParsedBill) -> None:
 
 
 def parse_bill_cells(cells: List[OcrCell]) -> ParsedBill:
+    """Coordinate row grouping, metadata extraction, and either table parsing strategy."""
     parsed = ParsedBill()
     rows = group_rows([c for c in cells if str(c.text).strip()])
     if not rows:
@@ -338,12 +352,14 @@ def parse_bill_cells(cells: List[OcrCell]) -> ParsedBill:
 
 
 # ---------------------------------------------------------------- OCR
+# Lazy, locked initialization avoids loading large OCR models until a scan is requested.
 
 _ocr_lock = threading.Lock()
 _ocr_instance = None
 
 
 def _get_ocr():
+    """Return one thread-safe PaddleOCR instance shared by supplier-bill scans."""
     global _ocr_instance
     with _ocr_lock:
         if _ocr_instance is None:
@@ -353,6 +369,7 @@ def _get_ocr():
 
 
 def extract_cells_from_image(image_path: str) -> List[OcrCell]:
+    """Run OCR on an image and preserve text-box geometry for table reconstruction."""
     import cv2
 
     image = cv2.imread(image_path)
@@ -376,48 +393,7 @@ def scan_supplier_bill(image_path: str) -> ParsedBill:
 
 
 # ---------------------------------------------------------------- database
-
-_schema_ready = False
-_schema_lock = threading.Lock()
-
-
-def ensure_schema(conn) -> None:
-    global _schema_ready
-    if _schema_ready:
-        return
-    with _schema_lock:
-        if _schema_ready:
-            return
-        cursor = conn.cursor()
-        cursor.execute("ALTER TABLE godown_stock ADD COLUMN IF NOT EXISTS cost_price NUMERIC(12,2)")
-        cursor.execute(
-            """CREATE TABLE IF NOT EXISTS supplier_bills (
-                   id BIGSERIAL PRIMARY KEY,
-                   supplier_name TEXT NOT NULL,
-                   invoice_number TEXT NOT NULL,
-                   bill_date DATE,
-                   uploaded_by TEXT NOT NULL,
-                   created_at TIMESTAMP NOT NULL DEFAULT now()
-               )"""
-        )
-        cursor.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS ux_supplier_bills_invoice
-               ON supplier_bills (LOWER(TRIM(supplier_name)), LOWER(TRIM(invoice_number)))"""
-        )
-        cursor.execute(
-            """CREATE TABLE IF NOT EXISTS supplier_bill_items (
-                   id BIGSERIAL PRIMARY KEY,
-                   bill_id BIGINT NOT NULL REFERENCES supplier_bills(id) ON DELETE CASCADE,
-                   item_name TEXT NOT NULL,
-                   quantity INTEGER NOT NULL CHECK (quantity > 0),
-                   unit_cost NUMERIC(12,2) NOT NULL DEFAULT 0,
-                   godown_item_id BIGINT,
-                   is_new_item BOOLEAN NOT NULL DEFAULT FALSE
-               )"""
-        )
-        conn.commit()
-        _schema_ready = True
-
+# Database helpers first match reviewed rows, then commit bill records and stock updates.
 
 def bill_already_recorded(conn, supplier_name: str, invoice_number: str) -> bool:
     if not supplier_name.strip() or not invoice_number.strip():
@@ -433,6 +409,7 @@ def bill_already_recorded(conn, supplier_name: str, invoice_number: str) -> bool
 
 
 def match_items_to_stock(conn, items: List[dict]) -> List[dict]:
+    """Attach existing stock records to extracted rows or mark rows as new items."""
     cursor = conn.cursor()
     cursor.execute("SELECT id, item, quantity, price, gst_percentage FROM godown_stock ORDER BY item ASC")
     stock = cursor.fetchall()
@@ -482,6 +459,7 @@ class BillRow:
 
 
 def _clean_rows(rows: List[BillRow]) -> List[BillRow]:
+    """Normalize and validate every reviewed row before opening the write transaction."""
     cleaned = []
     for row in rows:
         name = " ".join(str(row.item_name or "").split())
@@ -508,7 +486,7 @@ def _clean_rows(rows: List[BillRow]) -> List[BillRow]:
 
 def apply_bill_to_stock(conn, *, supplier_name: str, invoice_number: str,
                         bill_date: Optional[str], uploaded_by: str, rows: List[BillRow]) -> dict:
-    ensure_schema(conn)
+    """Record a unique supplier invoice and apply its reviewed quantities atomically."""
     supplier_name = " ".join(str(supplier_name or "").split())
     invoice_number = " ".join(str(invoice_number or "").split())
     if not supplier_name or not invoice_number:
@@ -523,6 +501,8 @@ def apply_bill_to_stock(conn, *, supplier_name: str, invoice_number: str,
 
     cursor = conn.cursor()
     try:
+        # Insert the invoice first so the unique supplier/invoice constraint
+        # prevents a duplicate scan from applying stock a second time.
         cursor.execute(
             """INSERT INTO supplier_bills (supplier_name, invoice_number, bill_date, uploaded_by)
                VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",

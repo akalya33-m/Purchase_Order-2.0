@@ -1,3 +1,5 @@
+"""Tests for protected owner-report aggregation and its missing-cost behavior."""
+
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -9,6 +11,8 @@ from backend import main
 
 
 class FakeCursor:
+    """Return queued query results so report calculations can be tested in isolation."""
+
     def __init__(self, results):
         self.results = iter(results)
         self.queries = []
@@ -33,6 +37,8 @@ class FakeConnection:
 
 
 class OwnerReportTests(unittest.TestCase):
+    """Ensure report summaries, date validation, and authorization stay correct."""
+
     def test_full_rankings_and_partial_profit(self):
         db = FakeConnection([
             [{"item_name": f"Item {i}", "quantity": 12 - i, "sales": Decimal("12.50")} for i in range(12)],

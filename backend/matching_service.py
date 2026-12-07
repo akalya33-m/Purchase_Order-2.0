@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 
 class CandidateItem(BaseModel):
+    """A sellable inventory row with its current stock and match score."""
+
     id: str
     item: str
     quantity: int = 0
@@ -23,6 +25,8 @@ class CandidateItem(BaseModel):
 
 
 class LLMMatch(BaseModel):
+    """Validated Groq decision; IDs must later be checked against the live catalog."""
+
     matched_candidate_id: Optional[str] = None
     confidence: float = Field(ge=0, le=1)
     reasoning: str = Field(min_length=1, max_length=1000)
@@ -30,6 +34,8 @@ class LLMMatch(BaseModel):
 
 
 class LLMParseExplanation(BaseModel):
+    """One explanation associated with an unparsed OCR line index."""
+
     line_index: int = Field(ge=0)
     reasoning: str = Field(min_length=1, max_length=1000)
 
@@ -39,6 +45,8 @@ class LLMParseExplanationBatch(BaseModel):
 
 
 class MatchResult(BaseModel):
+    """API-ready match decision, including alternatives and an audit trace."""
+
     status: str
     extracted_name: str
     requested_qty: int = Field(gt=0)
@@ -58,11 +66,14 @@ class MatchResult(BaseModel):
 
 @dataclass
 class GroqClient:
+    """Small HTTP client for the external semantic matching/explanation calls."""
+
     api_key: str
     model: str = "qwen/qwen3.8-27b"
     timeout: float = 20.0
 
     def _request_json(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """POST a JSON chat-completion request and decode the provider response."""
         request = urllib.request.Request(
             "https://api.groq.com/openai/v1/chat/completions",
             data=json.dumps(body).encode("utf-8"),
@@ -121,6 +132,7 @@ class GroqClient:
             raise RuntimeError(f"Groq matching failed: {exc}") from exc
 
     def explain_unparsed_lines(self, lines: List[Dict[str, Any]]) -> Dict[int, str]:
+        """Ask Groq to explain parser failures without converting them into bill items."""
         if not self.api_key:
             raise RuntimeError("GROQ_API_KEY is not configured")
 
@@ -162,6 +174,8 @@ class GroqClient:
 
 
 class HybridMatcher:
+    """Resolve OCR names using approved overrides, local scoring, then Groq."""
+
     def __init__(self, llm_client: Optional[GroqClient] = None, confidence_threshold: float = 0.65):
         self.llm_client = llm_client or GroqClient(
             api_key=os.getenv("GROQ_API_KEY", ""),
@@ -285,6 +299,7 @@ class HybridMatcher:
         )
 
     def retrieve_candidates(self, db, raw_name: str, limit: int = 12) -> List[CandidateItem]:
+        """Fetch a narrow database candidate set before ranking the full catalog."""
         cursor = db.cursor()
         cursor.execute(
             """SELECT id, item, quantity, price, gst_percentage, 1.0 AS similarity
@@ -324,6 +339,7 @@ class HybridMatcher:
         return sorted(candidates, key=lambda item: item.similarity, reverse=True)[:limit]
 
     def retrieve_catalog(self, db, include_out_of_stock: bool = True) -> List[CandidateItem]:
+        """Load the catalog needed for local and semantic matching decisions."""
         cursor = db.cursor()
         cursor.execute(
             f"""SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
@@ -334,6 +350,7 @@ class HybridMatcher:
         return [self._candidate(row) for row in cursor.fetchall()]
 
     def find_override(self, db, raw_name: str) -> Optional[CandidateItem]:
+        """Honor a previously approved OCR-name-to-stock-item mapping when present."""
         cursor = db.cursor()
         try:
             cursor.execute(
@@ -361,6 +378,7 @@ class HybridMatcher:
         bounding_box: Any = None,
         crop: Any = None,
     ) -> MatchResult:
+        """Run match stages in order and return unresolved choices for human review."""
         surrounding_items = list(surrounding_items)
         base = {
             "extracted_name": raw_name,

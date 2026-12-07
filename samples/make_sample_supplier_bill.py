@@ -7,6 +7,7 @@ OUT = os.path.join(os.path.dirname(__file__), "supplier_bill_sample.png")
 FONT_DIR = r"C:\Windows\Fonts"
 
 
+# Use an installed Windows font when available and a portable Pillow fallback otherwise.
 def font(name, size):
     try:
         return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
@@ -22,6 +23,7 @@ ROWS = [
     ("5", "Highlighter Yellow", "12", "22.00", "264.00"),
 ]
 
+# Draw a predictable supplier invoice layout that exercises the bill OCR parser.
 image = Image.new("RGB", (1400, 900), "white")
 draw = ImageDraw.Draw(image)
 bold, regular = font("arialbd.ttf", 34), font("arial.ttf", 28)

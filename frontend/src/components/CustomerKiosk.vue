@@ -1,19 +1,40 @@
 <template>
   <div class="card-glass">
+    <div class="journey-steps" aria-label="Order progress">
+      <div :class="{ current: step === 1, complete: step > 1 }" :aria-current="step === 1 ? 'step' : null"><span>01</span><div><strong>Customer</strong><small>Get started</small></div></div>
+      <i></i>
+      <div :class="{ current: step === 2, complete: step > 2 }" :aria-current="step === 2 ? 'step' : null"><span>02</span><div><strong>Order</strong><small>Add your items</small></div></div>
+      <i></i>
+      <div :class="{ current: step === 3 }" :aria-current="step === 3 ? 'step' : null"><span>03</span><div><strong>Billing</strong><small>Review & send</small></div></div>
+    </div>
     <!-- Step 1: Customer Identity Selection -->
     <div v-if="step === 1" class="step-container">
-      <h3>Step 1: Select Customer Status</h3>
+      <div class="step-intro"><div><span class="step-eyebrow">CUSTOMER DETAILS</span><h3>Step 1: Select Customer Status</h3><p>Verify an existing customer or register a new profile before billing.</p></div><span class="step-decoration" aria-hidden="true">✦</span></div>
 
-      <div class="toggle-group">
+      <div class="toggle-group customer-type-choices">
         <button 
-          :class="{ active: customerType === 'existing' }" 
+          type="button"
+          class="customer-choice existing-choice"
+          :class="{ active: customerType === 'existing' }"
+          :aria-pressed="customerType === 'existing'"
           @click="customerType = 'existing'">
-          Existing Customer
+          <span class="choice-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.2"/><path d="M5 19c.6-3.3 3.2-5 7-5s6.4 1.7 7 5"/><path d="M17.5 5.5h3m-1.5-1.5v3"/></svg>
+          </span>
+          <span class="choice-copy"><strong>Existing Customer</strong><small>Continue with your customer ID</small></span>
+          <span class="choice-indicator" aria-hidden="true">{{ customerType === 'existing' ? '✓' : '→' }}</span>
         </button>
         <button 
-          :class="{ active: customerType === 'new' }" 
+          type="button"
+          class="customer-choice new-choice"
+          :class="{ active: customerType === 'new' }"
+          :aria-pressed="customerType === 'new'"
           @click="customerType = 'new'">
-          New Customer
+          <span class="choice-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M2.5 19c.5-3.3 3-5 6.5-5 1.4 0 2.7.3 3.7.8M18 12v7m-3.5-3.5h7"/></svg>
+          </span>
+          <span class="choice-copy"><strong>New Customer</strong><small>Create your customer profile</small></span>
+          <span class="choice-indicator" aria-hidden="true">{{ customerType === 'new' ? '✓' : '→' }}</span>
         </button>
       </div>
 
@@ -268,8 +289,11 @@
 </template>
 
 <script>
+import { apiFetch } from '../api.js'
+
 export default {
   name: 'CustomerKiosk',
+  // Holds the active customer, OCR results, unresolved lines, and the draft cart.
   data() {
     return {
       step: 1,
@@ -298,6 +322,7 @@ export default {
       editLogs: []
     }
   },
+  // Derived state keeps address choices, searchable stock, totals, and OCR rows in sync.
   computed: {
     customerAddresses() {
       return this.verifiedCustomer
@@ -337,6 +362,7 @@ export default {
     }
   },
   methods: {
+    // Shared formatting and response helpers keep API errors readable in the kiosk.
     normalizeQuantity(value) {
       const parsed = Number(value);
       if (!Number.isFinite(parsed) || parsed <= 0) return 1;
@@ -362,6 +388,7 @@ export default {
         return (char === 'x' ? random : (random & 0x3 | 0x8)).toString(16);
       });
     },
+    // Activity events power funnel and product-interest reports independently of billing.
     startOrderSession() {
       this.orderSessionId = this.createOrderSessionId();
       this.lastReportedSearch = '';
@@ -369,7 +396,7 @@ export default {
     },
     recordOrderActivity(eventType, details = {}) {
       if (!this.orderSessionId) return;
-      fetch('/api/customer/order-activity', {
+      apiFetch('/api/customer/order-activity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -414,7 +441,7 @@ export default {
       this.error = null;
 
       try {
-        const res = await fetch('/api/customer/verify-or-register', {
+        const res = await apiFetch('/api/customer/verify-or-register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ is_new: false, customer_id: this.existingId, name: this.existingName })
@@ -430,6 +457,7 @@ export default {
         this.error = err.message;
       }
     },
+    // Existing customer profile changes require identity details already entered at step 1.
     async loadExistingForEdit() {
       if (!this.existingId.trim() || !this.existingName.trim()) {
         this.error = "Please enter your Customer ID and name.";
@@ -437,7 +465,7 @@ export default {
       }
       this.error = null;
       try {
-        const res = await fetch('/api/customer/verify-or-register', {
+        const res = await apiFetch('/api/customer/verify-or-register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ is_new: false, customer_id: this.existingId, name: this.existingName })
@@ -468,7 +496,7 @@ export default {
       }
       this.error = null;
       try {
-        const res = await fetch('/api/customer/update-profile', {
+        const res = await apiFetch('/api/customer/update-profile', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -494,7 +522,7 @@ export default {
       this.error = null;
 
       try {
-        const res = await fetch('/api/customer/verify-or-register', {
+        const res = await apiFetch('/api/customer/verify-or-register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ is_new: true, ...this.newCust })
@@ -513,13 +541,14 @@ export default {
         this.error = err.message;
       }
     },
+    // Catalog refresh and manual mode provide an alternative when no order slip is scanned.
     sellableStock(data) {
       return (Array.isArray(data) ? data : []).filter(item => Number(item.quantity) > 0 && Number(item.price) > 0);
     },
     // Re-read godown stock so items added from supplier bills appear in search without a page reload.
     async refreshCatalog() {
       try {
-        const res = await fetch('/api/admin/stock');
+        const res = await apiFetch('/api/catalog/stock');
         if (res.ok) this.godownCatalog = this.sellableStock(await res.json());
       } catch {
         // keep the last loaded catalog
@@ -532,7 +561,7 @@ export default {
       this.loading = true;
       this.error = null;
       try {
-        const res = await fetch('/api/admin/stock');
+        const res = await apiFetch('/api/catalog/stock');
         const data = await this.readResponse(res);
         if (!res.ok) throw new Error(data.detail || 'Unable to load the item catalog.');
         this.godownCatalog = this.sellableStock(data);
@@ -565,7 +594,7 @@ export default {
         const timeoutId = setTimeout(() => controller.abort(), 120000);
         let res;
         try {
-          res = await fetch('/api/ocr/scan', { method: 'POST', body: formData, signal: controller.signal });
+          res = await apiFetch('/api/ocr/scan', { method: 'POST', body: formData, signal: controller.signal });
         } finally {
           clearTimeout(timeoutId);
         }
@@ -639,6 +668,7 @@ export default {
         this.loading = false;
       }
     },
+    // Human review handles uncertain quantities, substitutions, and items the customer skips.
     unresolvedReason(item) {
       return item.reason || item.parse_reason || item.groq_reasoning || item.groq_error || 'Needs manual review.';
     },
@@ -732,6 +762,7 @@ export default {
       }
       this.error = null;
     },
+    // Cart edits are tracked for audit/reporting; final submission commits the order.
     onQuantityChange(row) {
       const previousQuantity = this.normalizeQuantity(row.original_qty);
       row.quantity = this.normalizeQuantity(row.quantity);
@@ -793,7 +824,7 @@ export default {
       };
 
       try {
-        const res = await fetch('/api/order/finalize', {
+        const res = await apiFetch('/api/order/finalize', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -819,6 +850,7 @@ export default {
 </script>
 
 <style scoped>
+/* Customer forms and searchable inventory controls used across the three steps. */
 .toggle-group { display: flex; gap: 12px; margin: 20px 0; }
 .toggle-group button { flex: 1; padding: 12px; border: 1px solid rgba(255,255,255,0.2); background: rgba(15,23,42,0.6); color: #94a3b8; border-radius: 8px; font-weight: 600; cursor: pointer; }
 .toggle-group button.active { background: #2563eb; color: #fff; border-color: #3b82f6; }
@@ -841,6 +873,7 @@ export default {
 .btn-success { background: #16a34a; color: #fff; padding: 10px 20px; border-radius: 8px; border: none; cursor: pointer; }
 .btn-warning { background: #d97706; color: #fff; padding: 8px 14px; border-radius: 6px; border: none; cursor: pointer; }
 .btn-danger { background: #dc2626; color: #fff; padding: 6px 12px; border-radius: 6px; border: none; cursor: pointer; }
+/* Unresolved OCR rows need a distinct review state and clear replacement actions. */
 .resolution-section { margin-top: 24px; background: rgba(220, 38, 38, 0.1); border: 1px solid rgba(220, 38, 38, 0.3); padding: 16px; border-radius: 12px; }
 .resolution-card { background: #1e293b; padding: 12px; border-radius: 8px; margin-top: 10px; }
 .resolution-actions { display: flex; gap: 10px; margin-top: 10px; }
@@ -852,6 +885,7 @@ export default {
 .styled-table { width: 100%; border-collapse: collapse; margin-top: 20px; }
 .styled-table th, .styled-table td { padding: 12px; border-bottom: 1px solid rgba(255,255,255,0.1); text-align: left; }
 .styled-table input { width: 70px; padding: 6px; background: #0f172a; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; }
+/* Explanations preserve the matching evidence so staff can audit automatic decisions. */
 .matching-help, .matching-score-note { color: #94a3b8; font-size: 0.85rem; margin-top: 8px; }
 .matching-details { min-width: 220px; }
 .matching-details summary { cursor: pointer; color: #93c5fd; }

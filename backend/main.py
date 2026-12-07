@@ -1,79 +1,55 @@
+"""FastAPI routes for customer orders, inventory administration, and reporting."""
+
 import os
 import tempfile
 from datetime import date
 from typing import List, Literal, Optional
 from uuid import UUID
-import psycopg2
-from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Header
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from backend import ocr_engine
+from backend.database import connect_database
 from backend.matching_service import HybridMatcher
 from backend import smtp_service
 from backend.supplier_bill_routes import create_supplier_bill_router
 
+# Local development reads backend/.env; hosted deployments inject these settings.
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 AUTHORIZED_PASSWORD = os.getenv("AUTHORIZED_PASSWORD")
 OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
 LOW_STOCK_THRESHOLD = 5
+FRONTEND_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5173,http://localhost:5174",
+    ).split(",")
+    if origin.strip()
+]
 app = FastAPI(title="Stationery Inventory & Billing System API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 matcher = HybridMatcher()
 
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_NAME = os.getenv("DB_NAME", "paddle_OCR")
-DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASS = os.getenv("DB_PASSWORD") or os.getenv("DB_PASS", "postgres")
-DB_PORT = os.getenv("DB_PORT", "5432")
-
 def get_db():
-    conn = psycopg2.connect(
-        host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS, port=DB_PORT,
-        cursor_factory=RealDictCursor
-    )
+    """Provide one request-scoped database connection and always close it."""
+    conn = connect_database()
     try:
         yield conn
     finally:
         conn.close()
 
-@app.on_event("startup")
-def ensure_customer_address_schema():
-    conn = psycopg2.connect(
-        host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS, port=DB_PORT,
-        cursor_factory=RealDictCursor
-    )
-    try:
-        cursor = conn.cursor()
-        cursor.execute("ALTER TABLE customer_details ADD COLUMN IF NOT EXISTS address2 TEXT NOT NULL DEFAULT ''")
-        cursor.execute(
-            """CREATE TABLE IF NOT EXISTS customer_order_activity (
-                   id BIGSERIAL PRIMARY KEY,
-                   session_id UUID NOT NULL,
-                   event_type VARCHAR(32) NOT NULL,
-                   customer_id TEXT,
-                   item_name VARCHAR(200),
-                   quantity INTEGER,
-                   previous_quantity INTEGER,
-                   channel VARCHAR(16),
-                   bill_number VARCHAR(100),
-                   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-               )"""
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_customer_order_activity_session "
-            "ON customer_order_activity (session_id, event_type)"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_customer_order_activity_created "
-            "ON customer_order_activity (created_at)"
-        )
-        conn.commit()
-        cursor.close()
-    finally:
-        conn.close()
-
-# Pydantic Schemas
+# Request schemas validate API payloads before route handlers touch the database.
 class CustomerRegistrationRequest(BaseModel):
     is_new: bool
     name: Optional[str] = ""
@@ -166,7 +142,7 @@ class CustomerProfileUpdateRequest(BaseModel):
     address: Optional[str] = ""
     address2: Optional[str] = ""
     gst_number: Optional[str] = ""
-# API Endpoints
+# Shared helpers for customer identity checks, low-stock alerts, and admin authorization.
 
 def normalize_customer_value(value):
     return " ".join(str(value or "").split()).casefold()
@@ -200,6 +176,8 @@ def authorize_stock_operator(role: str, password: str):
     if normalized_role not in {"admin", "authorized_person"}:
         raise HTTPException(status_code=400, detail="Invalid role. Use 'admin' or 'authorized_person'.")
     expected_password = ADMIN_PASSWORD if normalized_role == "admin" else AUTHORIZED_PASSWORD
+    if not expected_password:
+        raise HTTPException(status_code=503, detail=f"{normalized_role} credentials are not configured.")
     if password != expected_password:
         raise HTTPException(status_code=401, detail=f"Unauthorized: Invalid password for role '{normalized_role}'.")
     return normalized_role
@@ -207,6 +185,7 @@ def authorize_stock_operator(role: str, password: str):
 app.include_router(create_supplier_bill_router(get_db, authorize_stock_operator))
 
 
+# Admin access and inventory endpoints are protected before exposing or changing stock.
 @app.post("/admin/auth/verify")
 def verify_admin_access(req: AdminAuthRequest):
     role = authorize_stock_operator(req.role, req.password)
@@ -268,6 +247,8 @@ def delete_stock_item(req: DeleteStockRequest, db=Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
 
     
+# Customer self-service keeps registration, identity verification, and profile
+# updates in the same flow so bills can be tied to a known customer record.
 @app.post("/customer/verify-or-register")
 def verify_or_register_customer(req: CustomerRegistrationRequest, db=Depends(get_db)):
     cursor = db.cursor()
@@ -417,8 +398,16 @@ def update_customer_profile(req: CustomerProfileUpdateRequest, db=Depends(get_db
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+# Admin customer registration and stock catalog reads support the management panel;
+# the public catalog intentionally returns no purchase-cost information.
 @app.post("/admin/customer/register")
-def register_customer(cust: AdminCustomerRegister, db=Depends(get_db)):
+def register_customer(
+    cust: AdminCustomerRegister,
+    role: str = Header(..., alias="X-Admin-Role"),
+    password: str = Header(..., alias="X-Admin-Password"),
+    db=Depends(get_db),
+):
+    authorize_stock_operator(role, password)
     cursor = db.cursor()
     try:
         cursor.execute("SELECT * FROM customer_details WHERE UPPER(TRIM(id)) = UPPER(%s) FOR UPDATE", (cust.id.strip(),))
@@ -453,12 +442,28 @@ def register_customer(cust: AdminCustomerRegister, db=Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/catalog/stock")
+def get_public_stock_catalog(db=Depends(get_db)):
+    cursor = db.cursor()
+    cursor.execute(
+        "SELECT id, item, quantity, price, gst_percentage FROM godown_stock ORDER BY item ASC"
+    )
+    return cursor.fetchall()
+
+
 @app.get("/admin/stock")
-def get_godown_stock(db=Depends(get_db)):
+def get_godown_stock(
+    role: str = Header(..., alias="X-Admin-Role"),
+    password: str = Header(..., alias="X-Admin-Password"),
+    db=Depends(get_db),
+):
+    authorize_stock_operator(role, password)
     cursor = db.cursor()
     cursor.execute("SELECT * FROM godown_stock ORDER BY item ASC")
     return cursor.fetchall()
 
+# OCR scan parses the uploaded slip, matches candidates, and returns both
+# confident results and uncertain rows for the customer's manual review.
 @app.post("/ocr/scan")
 async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
     if file.content_type and not file.content_type.startswith("image/"):
@@ -624,6 +629,8 @@ async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
             except OSError:
                 pass
 
+# Finalize is the point where reviewed cart lines become a bill, inventory is
+# decremented, customer metrics are updated, and receipts/stock alerts are sent.
 @app.post("/order/finalize")
 def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
     cursor = db.cursor()
@@ -758,6 +765,8 @@ def finalize_order(req: FinalizeOrderRequest, db=Depends(get_db)):
             print(f"Failed to check/send low-stock alert after order failure: {alert_error}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# The kiosk records workflow events separately from completed bills so reports
+# can show searches, cart changes, and requests that did not become purchases.
 @app.post("/customer/order-activity")
 def record_order_activity(req: OrderActivityRequest, db=Depends(get_db)):
     cursor = db.cursor()
@@ -783,6 +792,8 @@ def record_order_activity(req: OrderActivityRequest, db=Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Unable to record order activity: {e}")
 
+# Sales reports combine finalized billing totals with customer activity events
+# to show revenue, product interest, unfulfilled requests, and order completion.
 @app.get("/admin/reports/sales")
 def get_sales_report(
     from_date: date,
@@ -1056,6 +1067,8 @@ def get_sales_report(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Unable to load sales report: {e}")
 
+# Owner summaries provide ranked sales and a clearly scoped estimate of gross
+# profit; bill lines without a unique known cost are excluded from that estimate.
 @app.get("/admin/reports/owner")
 def get_owner_report(
     from_date: date,
@@ -1144,8 +1157,34 @@ def get_owner_report(
         raise HTTPException(status_code=500, detail=f"Unable to load owner report: {e}")
 
 
+# Operational endpoints expose protected edit history and a lightweight
+# health response for the hosting provider's uptime check.
 @app.get("/admin/audit-logs")
-def get_audit_logs(db=Depends(get_db)):
+def get_audit_logs(
+    role: str = Header(..., alias="X-Admin-Role"),
+    password: str = Header(..., alias="X-Admin-Password"),
+    db=Depends(get_db),
+):
+    authorize_stock_operator(role, password)
     cursor = db.cursor()
     cursor.execute("SELECT * FROM order_edit_history ORDER BY edited_at DESC")
     return cursor.fetchall()
+
+@app.get("/healthz")
+def health_check():
+    return {"status": "ok"}
+
+frontend_dist = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+)
+if os.path.isdir(frontend_dist):
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+
+# Keep an outer CORS layer so unhandled errors also include CORS headers.
+app = CORSMiddleware(
+    app=app,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

@@ -1,5 +1,6 @@
 <template>
   <div class="supplier-panel">
+    <!-- Supplier scans remain drafts until a person checks the extracted fields and rows. -->
     <h4>Upload Supplier Bill</h4>
     <p class="section-desc">
       Upload the supplier's digital bill. Items and quantities are extracted, then you review them before
@@ -7,6 +8,7 @@
       GST is copied only when a rate is present on the bill.
     </p>
 
+    <!-- Each stage separates unreviewed OCR, editable data, and confirmed results. -->
     <div v-if="stage === 'upload'" class="upload-box">
       <input type="file" accept="image/*" @change="onFile" :disabled="busy" />
       <button class="btn-primary" :disabled="!file || busy" @click="scan">
@@ -120,13 +122,17 @@
 </template>
 
 <script>
+import { apiFetch } from '../api.js'
+
 export default {
   name: 'SupplierBillPanel',
+  // Credentials are passed from the parent admin session and never stored in this component.
   props: {
     role: { type: String, required: true },
     password: { type: String, required: true },
   },
   emits: ['stock-updated'],
+  // stage controls upload, review, and confirmation-result views in the template.
   data() {
     return {
       stage: 'upload',
@@ -144,6 +150,7 @@ export default {
     };
   },
   methods: {
+    // File selection and response decoding are shared by both request paths.
     onFile(event) {
       this.file = event.target.files[0] || null;
       this.error = null;
@@ -153,13 +160,19 @@ export default {
       try { return text ? JSON.parse(text) : {}; } catch { return { detail: text }; }
     },
     async scan() {
+      // Fetch stock options alongside OCR so the reviewer can map rows to existing items.
       if (!this.file) return;
       this.busy = true;
       this.error = null;
       try {
         const [stockRes, scanRes] = await Promise.all([
-          fetch('/api/admin/stock'),
-          fetch('/api/admin/supplier-bill/scan', { method: 'POST', body: this.buildScanForm() }),
+          apiFetch('/api/admin/stock', {
+            headers: {
+              'X-Admin-Role': this.role,
+              'X-Admin-Password': this.password
+            }
+          }),
+          apiFetch('/api/admin/supplier-bill/scan', { method: 'POST', body: this.buildScanForm() }),
         ]);
         const data = await this.readJson(scanRes);
         if (!scanRes.ok) throw new Error(data.detail || 'Bill scan failed.');
@@ -201,6 +214,7 @@ export default {
         warnings: [],
       });
     },
+    // Validate edits client-side before sending a bill that will alter inventory.
     needsQuantityReview(row) {
       return !Number.isInteger(row.quantity) || row.quantity <= 0 || row.quantity > 1000000;
     },
@@ -220,7 +234,7 @@ export default {
       }
       this.busy = true;
       try {
-        const res = await fetch('/api/admin/supplier-bill/confirm', {
+        const res = await apiFetch('/api/admin/supplier-bill/confirm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -251,6 +265,7 @@ export default {
         this.busy = false;
       }
     },
+    // Return to upload state after completion or cancellation without mutating stock.
     reset() {
       this.stage = 'upload';
       this.file = null;
@@ -264,6 +279,7 @@ export default {
 </script>
 
 <style scoped>
+/* Upload controls, invoice metadata fields, and the editable review table. */
 .section-desc { font-size: 0.85rem; color: #94a3b8; margin: 6px 0 16px; }
 .upload-box { display: flex; gap: 12px; align-items: center; }
 .upload-box input[type=file] { color: #cbd5e1; }
@@ -284,6 +300,7 @@ export default {
 .badge.new { background: #d97706; }
 .badge.review { background: #b45309; margin-top: 4px; }
 .row-warn { color: #fbbf24; font-size: 0.75rem; margin-top: 4px; }
+/* Status colors distinguish errors, OCR warnings, and successful stock updates. */
 .msg { margin: 10px 0; font-size: 0.9rem; }
 .msg.error { color: #ef4444; }
 .msg.warn { color: #fbbf24; }

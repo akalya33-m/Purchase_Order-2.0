@@ -1,5 +1,6 @@
+"""Supplier invoice parsing and stock-application regression tests."""
+
 import unittest
-from unittest.mock import patch
 
 from backend.supplier_bill_service import (
     BillRow,
@@ -12,10 +13,12 @@ from backend.supplier_bill_service import (
 
 
 def cell(text, x0, y, width=120, height=30, score=1.0):
+    """Create one positioned OCR box for the synthetic invoice fixtures."""
     return OcrCell(text, x0, x0 + width, y, y + height, score)
 
 
 def table(rows, header=("S.No", "Item Description", "Qty", "Rate", "Amount")):
+    """Build a predictable table layout that resembles OCR output from a bill."""
     xs = (60, 190, 800, 960, 1160)
     cells = [cell("Acme Traders", 60, 20), cell("Invoice No: ACM-77", 60, 80), cell("Date: 05/11/2026", 800, 80)]
     for text, x in zip(header, xs):
@@ -30,6 +33,8 @@ def table(rows, header=("S.No", "Item Description", "Qty", "Rate", "Amount")):
 
 
 class FakeConnection:
+    """Track stock inserts and transaction completion without a real database."""
+
     def __init__(self):
         self.inserted_stock = None
         self.did_commit = False
@@ -45,6 +50,8 @@ class FakeConnection:
 
 
 class FakeCursor:
+    """Answer only the SQL statements exercised by the stock-application tests."""
+
     def __init__(self, connection):
         self.connection = connection
         self.result = None
@@ -71,6 +78,8 @@ class FakeCursor:
 
 
 class ParserTests(unittest.TestCase):
+    """Cover metadata, row parsing, uncertainty warnings, and stock updates."""
+
     def test_extracts_metadata_and_rows(self):
         cells, y = table([("1", "A4 sheet", "500", "1.80", "900.00"), ("2", "Marker Pen", "24", "18.50", "444.00")])
         cells.append(cell("Total", 960, y))
@@ -103,30 +112,28 @@ class ParserTests(unittest.TestCase):
 
     def test_new_item_uses_cost_plus_two_and_bill_gst(self):
         connection = FakeConnection()
-        with patch("backend.supplier_bill_service.ensure_schema"):
-            apply_bill_to_stock(
-                connection,
-                supplier_name="Acme Traders",
-                invoice_number="ACM-77",
-                bill_date=None,
-                uploaded_by="admin",
-                rows=[BillRow("Marker Pen", 10, 5, gst_percentage=18)],
-            )
+        apply_bill_to_stock(
+            connection,
+            supplier_name="Acme Traders",
+            invoice_number="ACM-77",
+            bill_date=None,
+            uploaded_by="admin",
+            rows=[BillRow("Marker Pen", 10, 5, gst_percentage=18)],
+        )
 
         self.assertEqual(connection.inserted_stock, ("Marker Pen", 10, 7, 18, 5))
         self.assertTrue(connection.did_commit)
 
     def test_new_item_without_bill_gst_uses_zero_gst(self):
         connection = FakeConnection()
-        with patch("backend.supplier_bill_service.ensure_schema"):
-            apply_bill_to_stock(
-                connection,
-                supplier_name="Acme Traders",
-                invoice_number="ACM-78",
-                bill_date=None,
-                uploaded_by="admin",
-                rows=[BillRow("Marker Pen", 10, 5)],
-            )
+        apply_bill_to_stock(
+            connection,
+            supplier_name="Acme Traders",
+            invoice_number="ACM-78",
+            bill_date=None,
+            uploaded_by="admin",
+            rows=[BillRow("Marker Pen", 10, 5)],
+        )
 
         self.assertEqual(connection.inserted_stock, ("Marker Pen", 10, 7, 0, 5))
 

@@ -1,8 +1,10 @@
 <template>
   <div class="owner-report">
+    <!-- Loading and error states replace report content until data is available. -->
     <p v-if="error" class="notice error" role="alert">{{ error }}</p>
     <p v-else-if="loading" class="notice">Loading dashboard...</p>
     <template v-else-if="report">
+      <!-- Clickable summary cards select the detailed ranking or estimate below. -->
       <div class="cards">
         <button class="card blue" :class="{ selected: selected === 'items' }" :aria-pressed="selected === 'items'" @click="selected = 'items'">
           <span class="icon">📦</span><span>Most purchased item</span>
@@ -25,6 +27,7 @@
         </button>
       </div>
 
+      <!-- The selected card determines which ranked list, monthly chart, or profit view appears. -->
       <section class="detail">
         <template v-if="selected === 'items' || selected === 'customers'">
           <h4>{{ selected === 'items' ? '📦 Most purchased items' : '🏆 Most frequent customers' }}</h4>
@@ -91,17 +94,22 @@
 </template>
 
 <script>
+import { apiFetch } from '../api.js'
+
 export default {
   name: 'OwnerSalesDashboard',
+  // The parent supplies the selected report interval and the authenticated admin session.
   props: {
     fromDate: { type: String, required: true },
     toDate: { type: String, required: true },
     role: { type: String, required: true },
     password: { type: String, required: true }
   },
+  // Pagination and selected-card state are local presentation choices, not server data.
   data() {
     return { report: null, loading: false, error: '', selected: 'items', rankPage: 0, monthPage: 0, pageSize: 8 };
   },
+  // Keep the summary and chart scales derived from the loaded report response.
   computed: {
     topItem() { return this.report.items[0]; },
     topCustomer() { return this.report.customers[0]; },
@@ -127,12 +135,13 @@ export default {
   },
   mounted() { this.load(); },
   methods: {
+    // Load the protected report whenever this date-scoped dashboard is created.
     async load() {
       this.loading = true;
       this.error = '';
       try {
         const params = new URLSearchParams({ from_date: this.fromDate, to_date: this.toDate });
-        const response = await fetch(`/api/admin/reports/owner?${params}`, {
+        const response = await apiFetch(`/api/admin/reports/owner?${params}`, {
           headers: { 'X-Admin-Role': this.role, 'X-Admin-Password': this.password }
         });
         const data = await response.json();
@@ -144,6 +153,7 @@ export default {
         this.loading = false;
       }
     },
+    // Formatting helpers keep displayed totals and chart dimensions consistent.
     width(value, max) { return `${max > 0 ? Math.max(0, Math.min(100, Number(value) / max * 100)) : 0}%`; },
     number(value) { return Number(value).toLocaleString('en-IN'); },
     money(value) { return `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; },
@@ -153,6 +163,7 @@ export default {
 </script>
 
 <style scoped>
+/* Summary cards and detail panels establish the dashboard's responsive layout. */
 .owner-report { text-align: left; }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .card { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; padding: 18px; border: 1px solid #334155; border-radius: 14px; background: #1e293b; color: #cbd5e1; text-align: left; cursor: pointer; }
@@ -178,6 +189,7 @@ export default {
 .bar.items, .bar.sales { background: #38bdf8; }
 .bar.customers { background: #fbbf24; }
 .bar.cost { background: #fb7185; }
+/* Monthly bars, pagination, profit coverage, and status messages. */
 .rank-content small { display: block; margin-top: 5px; }
 .month-chart { display: flex; gap: 14px; overflow-x: auto; padding: 8px 0; }
 .month-column { display: flex; flex: 1 0 100px; flex-direction: column; align-items: center; gap: 7px; color: #cbd5e1; font-size: 0.8rem; text-align: center; }
