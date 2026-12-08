@@ -39,7 +39,7 @@
       </div>
 
       <!-- EXISTING CUSTOMER FORM -->
-      <div v-if="customerType === 'existing'" class="form-section">
+      <div v-show="customerType === 'existing'" class="form-section">
         <label>Enter Your Customer ID and Name:</label>
         <div class="form-row">
           <input v-model="existingId" placeholder="e.g. CUST-1001" />
@@ -64,7 +64,7 @@
       </div>
 
       <!-- NEW CUSTOMER FORM -->
-      <div v-if="customerType === 'new'" class="form-section">
+      <div v-show="customerType === 'new'" class="form-section">
         <h4>Register New Profile</h4>
         <div class="grid-form">
           <input v-model="newCust.name" placeholder="Full Name *" />
@@ -80,10 +80,12 @@
     </div>
 
     <!-- Step 2: Image OCR Scan & Resolution -->
-    <div v-if="step === 2" class="step-container">
+    <div v-show="step === 2" class="step-container">
       <div class="header-banner">
         <h3>Step 2: Upload Order Slip</h3>
-        <span class="badge">Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})</span>
+        <span v-if="verifiedCustomer" class="badge">
+          Customer: {{ verifiedCustomer.name }} ({{ verifiedCustomer.id }})
+        </span>
       </div>
       <div class="order-mode">
         <h4>How would you like to add your items?</h4>
@@ -232,14 +234,17 @@
         </div>
       </div>
 
-      <div v-if="matchingResultRows.length > 0 && unresolvedItems.length === 0" class="next-bar">
-        <span>All extracted items were matched automatically.</span>
-        <button class="btn-success" @click="enterCheckout">Next: Review Billing</button>
+      <div v-if="ocrMetrics && unresolvedItems.length === 0" class="next-bar">
+        <label class="review-confirmation">
+          <input v-model="reviewConfirmed" type="checkbox" />
+          I compared the cart with the original slip and added all missed products and quantities.
+        </label>
+        <button class="btn-success" :disabled="!reviewConfirmed" @click="enterCheckout">Next: Review Billing</button>
       </div>
     </div>
 
     <!-- Step 3: Interactive Pre-Billing Cart -->
-    <div v-if="step === 3" class="step-container">
+    <div v-show="step === 3" class="step-container">
       <h3>Step 3: Pre-Billing Review & Stock Synchronization</h3>
       <div class="catalog-search">
         <label for="catalog-search">Add an item from the catalog</label>
@@ -314,6 +319,7 @@ export default {
       scanGuardId: null,
       cart: [],
       orderSessionId: null,
+      reviewConfirmed: false,
       extractedItems: [],
       recognizedLines: [],
       ocrMetrics: null,
@@ -582,6 +588,7 @@ export default {
       this.recordOrderActivity('order_mode_selected', { channel: 'ocr' });
       this.loading = true;
       this.error = null;
+      this.reviewConfirmed = false;
       if (this.scanGuardId) clearTimeout(this.scanGuardId);
       this.scanGuardId = setTimeout(() => {
         this.loading = false;
@@ -692,7 +699,7 @@ export default {
       this.recordItemAdded(this.cart[this.cart.length - 1]);
       this.unresolvedItems.splice(idx, 1);
       this.error = null;
-      if (this.unresolvedItems.length === 0) this.enterCheckout();
+      this.reviewConfirmed = false;
     },
     replacementCandidates(item) {
       const q = (item.searchText || '').trim().toLocaleLowerCase();
@@ -717,8 +724,17 @@ export default {
     applyReplacement(item, idx, g) {
       if (!g) return;
       const replacementQty = item.requested_qty && item.requested_qty > 0
-        ? Math.min(item.requested_qty, g.quantity)
+        ? this.normalizeQuantity(item.requested_qty)
         : 1;
+      const existingRow = this.cart.find(
+        row => row.item_name.toLocaleLowerCase() === g.item.toLocaleLowerCase()
+      );
+      const alreadyInCart = existingRow ? this.normalizeQuantity(existingRow.quantity) : 0;
+      const availableQty = Number(g.quantity) || 0;
+      if (alreadyInCart + replacementQty > availableQty) {
+        this.error = `Only ${Math.max(0, availableQty - alreadyInCart)} units of ${g.item} remain available for this order.`;
+        return;
+      }
       this.cart.push({
         item_name: g.item,
         quantity: replacementQty,
@@ -728,7 +744,8 @@ export default {
       });
       this.recordItemAdded(this.cart[this.cart.length - 1]);
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.enterCheckout();
+      this.error = null;
+      this.reviewConfirmed = false;
     },
     skipItem(idx) {
       const item = this.unresolvedItems[idx];
@@ -739,28 +756,33 @@ export default {
         });
       }
       this.unresolvedItems.splice(idx, 1);
-      if (this.unresolvedItems.length === 0) this.enterCheckout();
+      this.reviewConfirmed = false;
     },
-    addCatalogItem(stockItem) {
+    addCatalogItem(stockItem, quantity = 1) {
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > stockItem.quantity) {
+        this.error = `Enter a quantity between 1 and ${stockItem.quantity} for ${stockItem.item}.`;
+        return;
+      }
       const existingRow = this.cart.find(row => row.item_name.toLocaleLowerCase() === stockItem.item.toLocaleLowerCase());
       if (existingRow) {
-        if (existingRow.quantity >= stockItem.quantity) {
+        if (existingRow.quantity + quantity > stockItem.quantity) {
           this.error = `Only ${stockItem.quantity} units of ${stockItem.item} are available.`;
           return;
         }
-        existingRow.quantity += 1;
+        existingRow.quantity += quantity;
         this.onQuantityChange(existingRow);
       } else {
         this.cart.push({
           item_name: stockItem.item,
-          quantity: 1,
+          quantity,
           unit_price: Number(stockItem.price),
           gst_percentage: Number(stockItem.gst_percentage),
-          original_qty: 1
+          original_qty: quantity
         });
         this.recordItemAdded(this.cart[this.cart.length - 1]);
       }
       this.error = null;
+      this.reviewConfirmed = false;
     },
     // Cart edits are tracked for audit/reporting; final submission commits the order.
     onQuantityChange(row) {
@@ -895,6 +917,8 @@ export default {
 .matching-steps { margin: 12px 0 0; padding-left: 22px; }
 .matching-steps > li { margin-top: 10px; }
 .matching-steps pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #0f172a; padding: 10px; border-radius: 6px; font-size: 0.75rem; margin-top: 6px; }
+.review-confirmation { display: flex; align-items: center; gap: 8px; }
+.review-confirmation input { width: 18px; height: 18px; }
 .total-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .next-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 24px; padding: 16px; border-top: 1px solid rgba(255,255,255,0.1); }
 .badge { background: #3b82f6; padding: 4px 8px; border-radius: 4px; font-size: 0.85rem; }

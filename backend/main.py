@@ -225,7 +225,6 @@ def add_new_stock_item(
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-
 @app.delete("/admin/stock/delete", dependencies=[Depends(require_stock_operator)])
 def delete_stock_item(
     req: DeleteStockRequest,
@@ -233,13 +232,19 @@ def delete_stock_item(
 ):
     cursor = db.cursor()
     try:
-        cursor.execute("SELECT item FROM godown_stock WHERE id = %s", (req.item_id,))
-        existing = cursor.fetchone()
-        if not existing:
+        cursor.execute(
+            "DELETE FROM godown_stock WHERE id = %s RETURNING item",
+            (req.item_id,),
+        )
+        deleted_item = cursor.fetchone()
+        if not deleted_item:
+            db.rollback()
             raise HTTPException(status_code=404, detail="Stock item not found.")
-        cursor.execute("DELETE FROM godown_stock WHERE id = %s", (req.item_id,))
         db.commit()
-        return {"status": "SUCCESS", "message": f"Deleted '{existing['item']}' from godown catalog."}
+        return {
+            "status": "SUCCESS",
+            "message": f"Deleted '{deleted_item['item']}' and its godown stock.",
+        }
     except HTTPException:
         db.rollback()
         raise

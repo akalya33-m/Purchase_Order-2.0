@@ -49,7 +49,7 @@
     </div>
 
     <!-- TAB 1: STOCK INVENTORY & GST EDITING -->
-    <div v-if="activeTab === 'stock'" class="admin-section">
+    <div v-show="activeTab === 'stock'" class="admin-section">
       <h4>Godown Stock Catalog</h4>
       <p class="section-desc">Modify quantities, unit prices, or GST percentages directly. Click "Save Changes" to authorize with password.</p>
       
@@ -78,7 +78,7 @@
               <button class="btn-success" @click="executeStockAction('update', s)">Save Changes</button>
             </td>
             <td>
-              <button class="btn-danger" @click="executeStockAction('delete', s)">Delete Item</button>
+              <button class="btn-danger" @click="requestDelete(s)">Delete Item</button>
             </td>
           </tr>
         </tbody>
@@ -86,7 +86,7 @@
     </div>
 
     <!-- TAB 2: ADD NEW ITEM TO CATALOG (UNLIMITED) -->
-    <div v-if="activeTab === 'add'" class="admin-section">
+    <div v-show="activeTab === 'add'" class="admin-section">
       <h4>Add Unlimited New Items to Catalog</h4>
       <div class="grid-form">
         <div class="form-group">
@@ -115,7 +115,7 @@
     </div>
 
     <!-- TAB 3: REGISTER / COMPLETE CUSTOMER PROFILE -->
-    <div v-if="activeTab === 'customer'" class="admin-section">
+    <div v-show="activeTab === 'customer'" class="admin-section">
       <h4>Register or Update Customer Profile</h4>
       <div class="grid-form">
         <div class="form-group">
@@ -147,7 +147,7 @@
     </div>
 
     <!-- TAB 4: AUDIT HISTORY LOGS -->
-    <div v-if="activeTab === 'audit'" class="admin-section">
+    <div v-show="activeTab === 'audit'" class="admin-section">
       <h4>Order & Stock Edit Audit History</h4>
       <table class="styled-table">
         <thead>
@@ -482,6 +482,11 @@ export default {
       if (!maximum || maximum <= 0) return '0%';
       return `${Math.max(0, Math.min(100, Number(value || 0) / maximum * 100))}%`;
     },
+    requestDelete(item) {
+      if (window.confirm(`Delete "${item.item}" and remove its current quantity from godown stock?`)) {
+        this.executeStockAction('delete', item);
+      }
+    },
     formatReportDate(value) {
       return new Date(`${value}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     },
@@ -556,7 +561,6 @@ export default {
         } else {
           throw new Error("Unsupported admin stock action.");
         }
-
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Failed to process stock action.");
         alert(data.message);
@@ -628,6 +632,7 @@ export default {
 .btn-primary { background: #2563eb; color: #fff; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; }
 .btn-success { background: #16a34a; color: #fff; padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
 .btn-danger { background: #dc2626; color: #fff; padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-weight: 500; }
+.styled-table .btn-danger { margin-left: 8px; }
 
 /* Authentication modal and the date-filtered sales report visualizations. */
 .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 999; }
