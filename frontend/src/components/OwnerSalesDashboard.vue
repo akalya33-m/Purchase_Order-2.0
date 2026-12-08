@@ -98,12 +98,11 @@ import { apiFetch } from '../api.js'
 
 export default {
   name: 'OwnerSalesDashboard',
-  // The parent supplies the selected report interval and the authenticated admin session.
+  // The parent supplies the selected report interval and short-lived session token.
   props: {
     fromDate: { type: String, required: true },
     toDate: { type: String, required: true },
-    role: { type: String, required: true },
-    password: { type: String, required: true }
+    token: { type: String, required: true }
   },
   // Pagination and selected-card state are local presentation choices, not server data.
   data() {
@@ -142,7 +141,7 @@ export default {
       try {
         const params = new URLSearchParams({ from_date: this.fromDate, to_date: this.toDate });
         const response = await apiFetch(`/api/admin/reports/owner?${params}`, {
-          headers: { 'X-Admin-Role': this.role, 'X-Admin-Password': this.password }
+          headers: { Authorization: `Bearer ${this.token}` }
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'Unable to load the owner dashboard.');

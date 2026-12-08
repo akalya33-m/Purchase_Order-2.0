@@ -423,6 +423,7 @@ A release is acceptable when:
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | PostgreSQL connection |
 | `ADMIN_PASSWORD` | Admin operations |
 | `AUTHORIZED_PASSWORD` | Authorized-person operations |
+| `ADMIN_SESSION_SECRET` | Sign short-lived admin bearer sessions |
 | `OWNER_EMAIL` | Low-stock and detection notifications |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Email delivery |
 | `GROQ_API_KEY` / Groq settings | Optional LLM-assisted catalog matching |

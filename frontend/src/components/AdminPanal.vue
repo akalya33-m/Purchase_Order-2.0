@@ -111,7 +111,7 @@
 
     <!-- TAB 2B: SUPPLIER BILL UPLOAD (separate component) -->
     <div v-if="activeTab === 'supplier'" class="admin-section">
-      <SupplierBillPanel :role="sessionRole" :password="sessionPassword" @stock-updated="loadAdminData" />
+      <SupplierBillPanel :token="sessionToken" @stock-updated="loadAdminData" />
     </div>
 
     <!-- TAB 3: REGISTER / COMPLETE CUSTOMER PROFILE -->
@@ -196,8 +196,7 @@
         :key="appliedReportDates.key"
         :from-date="appliedReportDates.from"
         :to-date="appliedReportDates.to"
-        :role="sessionRole"
-        :password="sessionPassword"
+        :token="sessionToken"
       />
       <details class="additional-insights">
         <summary>More customer insights</summary>
@@ -380,12 +379,15 @@ export default {
       entryRole: 'admin',
       entryPassword: '',
       entryError: null,
-      sessionRole: 'admin',
-      sessionPassword: '',
+      sessionToken: '',
+      sessionExpiryTimer: null,
     }
   },
   mounted() {
     this.accessGranted = false;
+  },
+  beforeUnmount() {
+    this.lockAccess();
   },
   // Chart maxima keep related bars comparable within each report section.
   computed: {
@@ -417,10 +419,12 @@ export default {
     // Locking clears credentials but preserves in-progress form drafts.
     lockAccess() {
       this.accessRequestId++;
+      if (this.sessionExpiryTimer) clearTimeout(this.sessionExpiryTimer);
+      this.sessionExpiryTimer = null;
       this.accessGranted = false;
       this.entryPassword = '';
       this.entryError = null;
-      this.sessionPassword = '';
+      this.sessionToken = '';
     },
     closeAccess() {
       this.lockAccess();
@@ -442,9 +446,13 @@ export default {
         const data = await res.json();
         if (requestId !== this.accessRequestId) return;
         if (!res.ok) throw new Error(data.detail || "Access denied.");
+        if (!data.access_token || !Number.isInteger(data.expires_in)) {
+          throw new Error("The server returned an invalid admin session.");
+        }
         this.accessGranted = true;
-        this.sessionRole = this.entryRole;
-        this.sessionPassword = this.entryPassword;
+        this.sessionToken = data.access_token;
+        this.entryPassword = '';
+        this.sessionExpiryTimer = setTimeout(() => this.lockAccess(), data.expires_in * 1000);
         this.loadAdminData();
       } catch (err) {
         if (requestId !== this.accessRequestId) return;
@@ -454,8 +462,7 @@ export default {
     async loadAdminData() {
       try {
         const adminHeaders = {
-          'X-Admin-Role': this.sessionRole,
-          'X-Admin-Password': this.sessionPassword
+          Authorization: `Bearer ${this.sessionToken}`
         };
         const resS = await apiFetch('/api/admin/stock', { headers: adminHeaders });
         if (resS.ok) this.stock = await resS.json();
@@ -498,10 +505,7 @@ export default {
           to_date: this.reportEndDate
         });
         const res = await apiFetch(`/api/admin/reports/sales?${params.toString()}`, {
-          headers: {
-            'X-Admin-Role': this.sessionRole,
-            'X-Admin-Password': this.sessionPassword
-          }
+          headers: this.adminAuthHeaders()
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Unable to load sales report.');
@@ -512,6 +516,9 @@ export default {
         this.reportLoading = false;
       }
     },
+    adminAuthHeaders() {
+      return { Authorization: `Bearer ${this.sessionToken}` };
+    },
     async executeStockAction(actionType, selectedItem = null) {
       try {
         let res;
@@ -519,10 +526,8 @@ export default {
           if (!this.newItem.item) throw new Error("Item name cannot be empty.");
           res = await apiFetch('/api/admin/stock/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...this.adminAuthHeaders() },
             body: JSON.stringify({
-              password: this.sessionPassword,
-              role: this.sessionRole,
               item: this.newItem.item,
               quantity: this.newItem.quantity,
               price: this.newItem.price,
@@ -532,10 +537,8 @@ export default {
         } else if (actionType === 'update') {
           res = await apiFetch('/api/admin/stock/update', {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...this.adminAuthHeaders() },
             body: JSON.stringify({
-              password: this.sessionPassword,
-              role: this.sessionRole,
               item_id: selectedItem.id,
               quantity: selectedItem.quantity,
               price: selectedItem.price,
@@ -545,10 +548,8 @@ export default {
         } else if (actionType === 'delete') {
           res = await apiFetch('/api/admin/stock/delete', {
             method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...this.adminAuthHeaders() },
             body: JSON.stringify({
-              password: this.sessionPassword,
-              role: this.sessionRole,
               item_id: selectedItem.id
             })
           });
@@ -579,8 +580,7 @@ export default {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Admin-Role': this.sessionRole,
-            'X-Admin-Password': this.sessionPassword
+            ...this.adminAuthHeaders()
           },
           body: JSON.stringify({
             ...this.custForm,

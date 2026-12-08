@@ -6,20 +6,25 @@ from datetime import date
 from typing import List, Literal, Optional
 from uuid import UUID
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Header
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from backend import ocr_engine
+from backend.admin_auth import (
+    ACCESS_TOKEN_TTL_SECONDS,
+    authenticate_operator,
+    issue_access_token,
+    require_stock_operator,
+)
 from backend.database import connect_database
+from backend.image_validation import validate_image_upload
 from backend.matching_service import HybridMatcher
 from backend import smtp_service
 from backend.supplier_bill_routes import create_supplier_bill_router
 
 # Local development reads backend/.env; hosted deployments inject these settings.
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
-AUTHORIZED_PASSWORD = os.getenv("AUTHORIZED_PASSWORD")
 OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
 LOW_STOCK_THRESHOLD = 5
 FRONTEND_ORIGINS = [
@@ -52,39 +57,39 @@ def get_db():
 # Request schemas validate API payloads before route handlers touch the database.
 class CustomerRegistrationRequest(BaseModel):
     is_new: bool
-    name: Optional[str] = ""
-    email: Optional[str] = ""
-    address: Optional[str] = ""
-    address2: Optional[str] = ""
-    gst_number: Optional[str] = ""
-    customer_id: Optional[str] = None
+    name: Optional[str] = Field(default="", max_length=200)
+    email: Optional[str] = Field(default="", max_length=320)
+    address: Optional[str] = Field(default="", max_length=500)
+    address2: Optional[str] = Field(default="", max_length=500)
+    gst_number: Optional[str] = Field(default="", max_length=30)
+    customer_id: Optional[str] = Field(default=None, max_length=100)
 
 class AdminCustomerRegister(BaseModel):
-    id: str
-    name: str
-    email: str
-    address: Optional[str] = ""
-    address2: Optional[str] = ""
-    gst_number: Optional[str] = ""
+    id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=1, max_length=320)
+    address: Optional[str] = Field(default="", max_length=500)
+    address2: Optional[str] = Field(default="", max_length=500)
+    gst_number: Optional[str] = Field(default="", max_length=30)
 
 class CartItem(BaseModel):
-    item_name: str
-    quantity: int
-    unit_price: float
-    gst_percentage: float
+    item_name: str = Field(min_length=1, max_length=200)
+    quantity: int = Field(ge=1, le=1_000_000)
+    unit_price: float = Field(ge=0, allow_inf_nan=False)
+    gst_percentage: float = Field(ge=0, le=100, allow_inf_nan=False)
 
 class PreBillingEditRequest(BaseModel):
-    bill_number: Optional[str] = "PRE-DRAFT"
-    edit_stage: str  # 'PRE_BILLING' or 'POST_BILLING'
-    item_name: str
-    old_quantity: int
-    new_quantity: int
+    bill_number: Optional[str] = Field(default="PRE-DRAFT", max_length=100)
+    edit_stage: Literal["PRE_BILLING", "POST_BILLING"]
+    item_name: str = Field(min_length=1, max_length=200)
+    old_quantity: int = Field(ge=0, le=1_000_000)
+    new_quantity: int = Field(ge=0, le=1_000_000)
 
 class FinalizeOrderRequest(BaseModel):
-    customer_id: str
-    delivery_address: Optional[str] = None
-    items: List[CartItem]
-    edit_logs: List[PreBillingEditRequest] = []
+    customer_id: str = Field(min_length=1, max_length=100)
+    delivery_address: Optional[str] = Field(default=None, max_length=500)
+    items: List[CartItem] = Field(min_length=1, max_length=500)
+    edit_logs: List[PreBillingEditRequest] = Field(default_factory=list, max_length=1000)
     session_id: Optional[UUID] = None
     order_mode: Optional[Literal["ocr", "manual"]] = None
 
@@ -110,38 +115,32 @@ class OrderActivityRequest(BaseModel):
     channel: Optional[Literal["ocr", "manual"]] = None
 
 class UpdateStockRequest(BaseModel):
-    role: str = "admin"
-    password: str
-    item_id: int
-    quantity: int
-    gst_percentage: float
-    price: float
+    item_id: int = Field(gt=0)
+    quantity: int = Field(ge=0, le=1_000_000)
+    gst_percentage: float = Field(ge=0, le=100, allow_inf_nan=False)
+    price: float = Field(ge=0, allow_inf_nan=False)
 
 class AddStockRequest(BaseModel):
-    role: str = "admin"
-    password: str
-    item: str
-    quantity: int
-    price: float
-    gst_percentage: float
+    item: str = Field(min_length=1, max_length=200)
+    quantity: int = Field(ge=0, le=1_000_000)
+    price: float = Field(ge=0, allow_inf_nan=False)
+    gst_percentage: float = Field(ge=0, le=100, allow_inf_nan=False)
 
 class DeleteStockRequest(BaseModel):
-    role: str = "admin"
-    password: str
-    item_id: int
+    item_id: int = Field(gt=0)
 
 class AdminAuthRequest(BaseModel):
-    role: str = "admin"
-    password: str
+    role: Literal["admin", "authorized_person"]
+    password: str = Field(min_length=1, max_length=256)
 
 class CustomerProfileUpdateRequest(BaseModel):
-    customer_id: str
-    current_name: str
-    name: Optional[str] = ""
-    email: Optional[str] = ""
-    address: Optional[str] = ""
-    address2: Optional[str] = ""
-    gst_number: Optional[str] = ""
+    customer_id: str = Field(min_length=1, max_length=100)
+    current_name: str = Field(min_length=1, max_length=200)
+    name: Optional[str] = Field(default="", max_length=200)
+    email: Optional[str] = Field(default="", max_length=320)
+    address: Optional[str] = Field(default="", max_length=500)
+    address2: Optional[str] = Field(default="", max_length=500)
+    gst_number: Optional[str] = Field(default="", max_length=30)
 # Shared helpers for customer identity checks, low-stock alerts, and admin authorization.
 
 def normalize_customer_value(value):
@@ -171,29 +170,27 @@ def _send_low_stock_alert(items):
     )
 
 
-def authorize_stock_operator(role: str, password: str):
-    normalized_role = (role or "").strip().lower()
-    if normalized_role not in {"admin", "authorized_person"}:
-        raise HTTPException(status_code=400, detail="Invalid role. Use 'admin' or 'authorized_person'.")
-    expected_password = ADMIN_PASSWORD if normalized_role == "admin" else AUTHORIZED_PASSWORD
-    if not expected_password:
-        raise HTTPException(status_code=503, detail=f"{normalized_role} credentials are not configured.")
-    if password != expected_password:
-        raise HTTPException(status_code=401, detail=f"Unauthorized: Invalid password for role '{normalized_role}'.")
-    return normalized_role
-
-app.include_router(create_supplier_bill_router(get_db, authorize_stock_operator))
+app.include_router(create_supplier_bill_router(get_db, require_stock_operator))
 
 
 # Admin access and inventory endpoints are protected before exposing or changing stock.
 @app.post("/admin/auth/verify")
 def verify_admin_access(req: AdminAuthRequest):
-    role = authorize_stock_operator(req.role, req.password)
-    return {"status": "SUCCESS", "role": role}
+    role = authenticate_operator(req.role, req.password)
+    token = issue_access_token(role)
+    return {
+        "status": "SUCCESS",
+        "role": role,
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_TTL_SECONDS,
+    }
 
-@app.put("/admin/stock/update")
-def update_stock_item(req: UpdateStockRequest, db=Depends(get_db)):
-    authorize_stock_operator(req.role, req.password)
+@app.put("/admin/stock/update", dependencies=[Depends(require_stock_operator)])
+def update_stock_item(
+    req: UpdateStockRequest,
+    db=Depends(get_db),
+):
         
     cursor = db.cursor()
     try:
@@ -209,9 +206,11 @@ def update_stock_item(req: UpdateStockRequest, db=Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/admin/stock/add")
-def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
-    authorize_stock_operator(req.role, req.password)
+@app.post("/admin/stock/add", dependencies=[Depends(require_stock_operator)])
+def add_new_stock_item(
+    req: AddStockRequest,
+    db=Depends(get_db),
+):
         
     cursor = db.cursor()
     try:
@@ -227,9 +226,11 @@ def add_new_stock_item(req: AddStockRequest, db=Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/admin/stock/delete")
-def delete_stock_item(req: DeleteStockRequest, db=Depends(get_db)):
-    authorize_stock_operator(req.role, req.password)
+@app.delete("/admin/stock/delete", dependencies=[Depends(require_stock_operator)])
+def delete_stock_item(
+    req: DeleteStockRequest,
+    db=Depends(get_db),
+):
     cursor = db.cursor()
     try:
         cursor.execute("SELECT item FROM godown_stock WHERE id = %s", (req.item_id,))
@@ -400,14 +401,11 @@ def update_customer_profile(req: CustomerProfileUpdateRequest, db=Depends(get_db
 
 # Admin customer registration and stock catalog reads support the management panel;
 # the public catalog intentionally returns no purchase-cost information.
-@app.post("/admin/customer/register")
+@app.post("/admin/customer/register", dependencies=[Depends(require_stock_operator)])
 def register_customer(
     cust: AdminCustomerRegister,
-    role: str = Header(..., alias="X-Admin-Role"),
-    password: str = Header(..., alias="X-Admin-Password"),
     db=Depends(get_db),
 ):
-    authorize_stock_operator(role, password)
     cursor = db.cursor()
     try:
         cursor.execute("SELECT * FROM customer_details WHERE UPPER(TRIM(id)) = UPPER(%s) FOR UPDATE", (cust.id.strip(),))
@@ -451,13 +449,10 @@ def get_public_stock_catalog(db=Depends(get_db)):
     return cursor.fetchall()
 
 
-@app.get("/admin/stock")
+@app.get("/admin/stock", dependencies=[Depends(require_stock_operator)])
 def get_godown_stock(
-    role: str = Header(..., alias="X-Admin-Role"),
-    password: str = Header(..., alias="X-Admin-Password"),
     db=Depends(get_db),
 ):
-    authorize_stock_operator(role, password)
     cursor = db.cursor()
     cursor.execute("SELECT * FROM godown_stock ORDER BY item ASC")
     return cursor.fetchall()
@@ -466,12 +461,9 @@ def get_godown_stock(
 # confident results and uncertain rows for the customer's manual review.
 @app.post("/ocr/scan")
 async def ocr_scan_and_match(file: UploadFile = File(...), db=Depends(get_db)):
-    if file.content_type and not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=415, detail="Only image uploads are supported.")
-
-    contents = await file.read()
-    if not contents:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    max_upload_bytes = 10 * 1024 * 1024
+    contents = await file.read(max_upload_bytes + 1)
+    validate_image_upload(contents, file.content_type, max_upload_bytes)
 
     temp_path = None
     try:
@@ -794,15 +786,12 @@ def record_order_activity(req: OrderActivityRequest, db=Depends(get_db)):
 
 # Sales reports combine finalized billing totals with customer activity events
 # to show revenue, product interest, unfulfilled requests, and order completion.
-@app.get("/admin/reports/sales")
+@app.get("/admin/reports/sales", dependencies=[Depends(require_stock_operator)])
 def get_sales_report(
     from_date: date,
     to_date: date,
-    role: str = Header(..., alias="X-Admin-Role"),
-    password: str = Header(..., alias="X-Admin-Password"),
     db=Depends(get_db),
 ):
-    authorize_stock_operator(role, password)
     if from_date > to_date:
         raise HTTPException(status_code=400, detail="Start date must be on or before end date.")
 
@@ -1069,15 +1058,12 @@ def get_sales_report(
 
 # Owner summaries provide ranked sales and a clearly scoped estimate of gross
 # profit; bill lines without a unique known cost are excluded from that estimate.
-@app.get("/admin/reports/owner")
+@app.get("/admin/reports/owner", dependencies=[Depends(require_stock_operator)])
 def get_owner_report(
     from_date: date,
     to_date: date,
-    role: str = Header(..., alias="X-Admin-Role"),
-    password: str = Header(..., alias="X-Admin-Password"),
     db=Depends(get_db),
 ):
-    authorize_stock_operator(role, password)
     if from_date > to_date:
         raise HTTPException(status_code=400, detail="Start date must be on or before end date.")
 
@@ -1159,13 +1145,10 @@ def get_owner_report(
 
 # Operational endpoints expose protected edit history and a lightweight
 # health response for the hosting provider's uptime check.
-@app.get("/admin/audit-logs")
+@app.get("/admin/audit-logs", dependencies=[Depends(require_stock_operator)])
 def get_audit_logs(
-    role: str = Header(..., alias="X-Admin-Role"),
-    password: str = Header(..., alias="X-Admin-Password"),
     db=Depends(get_db),
 ):
-    authorize_stock_operator(role, password)
     cursor = db.cursor()
     cursor.execute("SELECT * FROM order_edit_history ORDER BY edited_at DESC")
     return cursor.fetchall()

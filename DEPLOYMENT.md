@@ -11,8 +11,8 @@ Back up the existing PostgreSQL database before changing or migrating it.
 Do not overwrite the source database. The migration below only adds missing
 objects and does not delete application data.
 
-From PowerShell, set the source and backup file paths and export a portable
-backup. This command purpose is to preserve the current records for transfer:
+From PowerShell, set the source URL and export a portable backup. This command
+purpose is to preserve the current records for transfer:
 
 ```powershell
 $env:LOCAL_DATABASE_URL = Read-Host "Local PostgreSQL connection URL"
@@ -21,6 +21,22 @@ pg_dump --format=custom --no-owner --file .\purchase_order.backup --dbname $env:
 
 Rotate any credentials that were previously used or shared. Do not commit
 `.env` files or paste secrets into source files.
+
+For a backup of the deployed Render database, use the included PowerShell
+script from the repository root:
+
+```powershell
+.\scripts\backup-postgres.ps1
+```
+
+It securely prompts for Render's **External Database URL**, uses `pg_dump`,
+and saves a timestamped backup under
+`$HOME\PurchaseOrderBackups` (outside the repository). Install PostgreSQL
+command-line tools if `pg_dump` is unavailable. The script checks that a
+non-empty archive is created and removes its temporary database credentials
+from the PowerShell environment. Run it regularly and before the free database
+expires. Keep the backup private and copy it to a second safe location; a copy
+only on this computer is not an off-site backup.
 
 ## 2. Apply the PostgreSQL migration
 
@@ -42,8 +58,8 @@ apply only migrations that are not recorded as applied:
 python -m backend.migrate
 ```
 
-The Render Blueprint runs this same command as a pre-deploy step. It takes a
-PostgreSQL advisory lock, skips recorded migrations, and records successful
+The free Render Blueprint runs this command before starting the API. It takes
+a PostgreSQL advisory lock, skips recorded migrations, and records successful
 migrations. Do not add `CREATE TABLE` statements to request handlers.
 
 To check the schema ledger from pgAdmin:
@@ -72,17 +88,33 @@ HAVING COUNT(*) > 1;
 1. Push the intended source changes to the Git branch you want to deploy.
 2. In Render, choose **New → Blueprint** and select this repository.
 3. Review the services in `render.yaml`. The API and database are both in
-   Singapore to reduce their connection latency. The API uses a 2 GB plan for
-   OCR model memory; the PostgreSQL plan and 5 GB storage are initial settings
-   that can be adjusted as usage becomes clear.
+   Singapore, and both are configured on Render's free plans for a demo.
+   Understand the limits before continuing:
+   - The API has 512 MB RAM, spins down after 15 minutes without traffic, and
+     can take about a minute to wake. PaddleOCR may exceed this memory limit
+     during a scan, so OCR is not guaranteed to work on this plan.
+   - Render's free PostgreSQL has 1 GB storage, no backups, and expires after
+     30 days. Export any data you want to keep before it expires.
+   - Render blocks outbound SMTP ports 25, 465, and 587 on free web services,
+     so invoice and low-stock emails will not send from this deployment.
+   - These free services are for demos, not real customer data or production.
 4. Enter fresh values for the prompted secrets and configuration:
-   `ADMIN_PASSWORD`, `AUTHORIZED_PASSWORD`, `FRONTEND_ORIGINS`,
+   `ADMIN_PASSWORD`, `AUTHORIZED_PASSWORD`, `ADMIN_SESSION_SECRET`, `FRONTEND_ORIGINS`,
    `GROQ_API_KEY`, `SENDER_EMAIL`, `SENDER_PASSWORD`, and `OWNER_EMAIL`.
    Keep the database connection string private; Render supplies
    `DATABASE_URL` from the database service.
-5. Let the first Render deployment complete its pre-deploy migration, which
-   creates the schema in the new, empty hosted database. Before allowing users
-   to create records, import the existing database's records into that schema.
+   Generate `ADMIN_SESSION_SECRET` locally with
+   `python -c "import secrets; print(secrets.token_urlsafe(48))"` and enter it
+   directly in Render. Do not commit or share the generated value. Admin
+   passwords are exchanged for signed bearer sessions that expire after
+   30 minutes; the frontend clears its session when it expires or is locked.
+   Deploy the updated API and frontend together because the old password-header
+   authentication has been replaced. For local development, add the same
+   three values to `backend/.env`; keep that file untracked.
+5. Let the first Render deployment start. The API start command runs the
+   migration before launching FastAPI, creating the schema in the new, empty
+   hosted database. If you are importing data for a demo, do so before using
+   the application:
    In Render, copy the **External Database URL** for this one-time laptop
    transfer; the running API uses Render's private internal database URL. The
    purpose of this command is to import records without reapplying table/index
@@ -95,10 +127,9 @@ HAVING COUNT(*) > 1;
 
    The data-only option prevents the backup's table definitions from colliding
    with the schema already created by the migration. Confirm the restore
-   completes without errors and compare important record counts before opening
-   the application to customers. The Render pre-deploy step applies future
-   migrations automatically; do not restore a full backup over the deployed
-   schema.
+   completes without errors and compare important record counts. On every API
+   start, the migration runner safely skips versions already recorded; do not
+   restore a full backup over the deployed schema.
    When finished, clear the external URL from this PowerShell session:
 
    ```powershell
@@ -108,12 +139,22 @@ HAVING COUNT(*) > 1;
    Render-provided API hostname for the frontend until you configure a custom
    domain.
 
-If starting with a new empty database instead of restoring a backup, the
-pre-deploy command creates the schema automatically. The inventory catalog
-will still need to be populated through the existing admin workflow or
-imported from the local database.
+If starting with a new empty database instead of restoring a backup, the API
+start command creates the schema automatically. The inventory catalog will
+still need to be populated through the existing admin workflow or imported
+from the local database.
 
-## 4. Deploy the frontend to Cloudflare Pages
+## 4. Protect and restore PostgreSQL backups
+
+The Render Free database does not provide managed backups. The manual
+`scripts/backup-postgres.ps1` export is a PostgreSQL custom-format archive.
+To restore it, use `pg_restore` against a separate, empty PostgreSQL database
+first; verify the restored tables and important record counts before using
+that database. Never test a restore over the only copy of your production
+data. Backup archives can contain customer and sales information, so keep
+them encrypted or in access-controlled storage and outside GitHub.
+
+## 5. Deploy the frontend to Cloudflare Pages
 
 Create a Pages project from the same Git repository with:
 
@@ -132,7 +173,7 @@ a custom Cloudflare domain later, add that origin too and update
 `VITE_API_BASE_URL` if the API gets a custom hostname. Rebuild/redeploy Pages
 after changing its `VITE_*` setting.
 
-## 5. Verify the deployment
+## 6. Verify the deployment
 
 Run the backend tests and production frontend build locally before deploying.
 After deployment, verify the following using test records first:

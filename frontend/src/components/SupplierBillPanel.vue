@@ -126,10 +126,9 @@ import { apiFetch } from '../api.js'
 
 export default {
   name: 'SupplierBillPanel',
-  // Credentials are passed from the parent admin session and never stored in this component.
+  // The parent passes a short-lived access token for protected requests.
   props: {
-    role: { type: String, required: true },
-    password: { type: String, required: true },
+    token: { type: String, required: true },
   },
   emits: ['stock-updated'],
   // stage controls upload, review, and confirmation-result views in the template.
@@ -167,12 +166,13 @@ export default {
       try {
         const [stockRes, scanRes] = await Promise.all([
           apiFetch('/api/admin/stock', {
-            headers: {
-              'X-Admin-Role': this.role,
-              'X-Admin-Password': this.password
-            }
+            headers: { Authorization: `Bearer ${this.token}` }
           }),
-          apiFetch('/api/admin/supplier-bill/scan', { method: 'POST', body: this.buildScanForm() }),
+          apiFetch('/api/admin/supplier-bill/scan', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${this.token}` },
+            body: this.buildScanForm()
+          }),
         ]);
         const data = await this.readJson(scanRes);
         if (!scanRes.ok) throw new Error(data.detail || 'Bill scan failed.');
@@ -199,8 +199,6 @@ export default {
     },
     buildScanForm() {
       const form = new FormData();
-      form.append('role', this.role);
-      form.append('password', this.password);
       form.append('file', this.file);
       return form;
     },
@@ -236,10 +234,11 @@ export default {
       try {
         const res = await apiFetch('/api/admin/supplier-bill/confirm', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.token}`
+          },
           body: JSON.stringify({
-            role: this.role,
-            password: this.password,
             supplier_name: this.supplierName,
             invoice_number: this.invoiceNumber,
             bill_date: this.billDate || null,

@@ -4,52 +4,43 @@ import os
 import tempfile
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pydantic import BaseModel, Field
 
 from backend import supplier_bill_service as service
+from backend.image_validation import validate_image_upload
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 # Request models validate bill rows before any stock changes are attempted.
 class SupplierBillRow(BaseModel):
-    item_name: str
-    quantity: int
-    unit_cost: float = 0.0
-    godown_item_id: Optional[int] = None
-    gst_percentage: Optional[float] = None
+    item_name: str = Field(min_length=1, max_length=200)
+    quantity: int = Field(gt=0, le=1_000_000)
+    unit_cost: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    godown_item_id: Optional[int] = Field(default=None, gt=0)
+    gst_percentage: Optional[float] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
 
 
 class SupplierBillConfirmRequest(BaseModel):
-    role: str = "admin"
-    password: str
-    supplier_name: str
-    invoice_number: str
-    bill_date: Optional[str] = None
-    items: List[SupplierBillRow]
+    supplier_name: str = Field(min_length=1, max_length=200)
+    invoice_number: str = Field(min_length=1, max_length=100)
+    bill_date: Optional[str] = Field(default=None, max_length=30)
+    items: List[SupplierBillRow] = Field(min_length=1, max_length=500)
 
 
 def create_supplier_bill_router(get_db, authorize) -> APIRouter:
-    """`authorize(role, password)` must raise HTTPException and return the normalized role."""
+    """Protect supplier-bill operations with the shared bearer-token dependency."""
     router = APIRouter(prefix="/admin/supplier-bill", tags=["supplier-bill"])
 
     # Scan parses the uploaded image and returns a draft for human verification.
-    @router.post("/scan")
+    @router.post("/scan", dependencies=[Depends(authorize)])
     def scan_supplier_bill(
-        role: str = Form("admin"),
-        password: str = Form(...),
         file: UploadFile = File(...),
         db=Depends(get_db),
     ):
-        authorize(role, password)
-        if file.content_type and not file.content_type.startswith("image/"):
-            raise HTTPException(status_code=415, detail="Only image uploads are supported.")
         contents = file.file.read(MAX_UPLOAD_BYTES + 1)
-        if not contents:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        if len(contents) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Image is larger than 10 MB.")
+        validate_image_upload(contents, file.content_type, MAX_UPLOAD_BYTES)
 
         temp_path = None
         try:
@@ -82,8 +73,11 @@ def create_supplier_bill_router(get_db, authorize) -> APIRouter:
 
     # Confirm persists only the reviewed bill and then applies its stock changes.
     @router.post("/confirm")
-    def confirm_supplier_bill(req: SupplierBillConfirmRequest, db=Depends(get_db)):
-        role = authorize(req.role, req.password)
+    def confirm_supplier_bill(
+        req: SupplierBillConfirmRequest,
+        role: str = Depends(authorize),
+        db=Depends(get_db),
+    ):
         rows = [
             service.BillRow(r.item_name, r.quantity, r.unit_cost, r.godown_item_id, r.gst_percentage)
             for r in req.items

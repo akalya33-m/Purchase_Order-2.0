@@ -2,19 +2,17 @@ databases:
   - name: purchase-order-postgres
     databaseName: purchase_order
     user: purchase_order_app
-    plan: 0.5c-1g
+    plan: free
     region: singapore
-    diskSizeGB: 5
 
 services:
   - type: web
     name: purchase-order-api
     runtime: python
-    plan: 1c-2g
+    plan: free
     region: singapore
     buildCommand: pip install -r requirements.txt
-    preDeployCommand: python -m backend.migrate
-    startCommand: python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    startCommand: python -m backend.migrate && python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
     envVars:
       - key: DATABASE_URL
@@ -24,6 +22,8 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: AUTHORIZED_PASSWORD
+        sync: false
+      - key: ADMIN_SESSION_SECRET
         sync: false
       - key: FRONTEND_ORIGINS
         sync: false

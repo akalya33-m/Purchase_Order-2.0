@@ -341,12 +341,18 @@ class HybridMatcher:
     def retrieve_catalog(self, db, include_out_of_stock: bool = True) -> List[CandidateItem]:
         """Load the catalog needed for local and semantic matching decisions."""
         cursor = db.cursor()
-        cursor.execute(
-            f"""SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
+        query = (
+            """SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
                FROM godown_stock
-               {"WHERE price > 0" if include_out_of_stock else "WHERE quantity > 0 AND price > 0"}
+               WHERE price > 0
                ORDER BY item ASC"""
+            if include_out_of_stock
+            else """SELECT id, item, quantity, price, gst_percentage, 0.0 AS similarity
+                    FROM godown_stock
+                    WHERE quantity > 0 AND price > 0
+                    ORDER BY item ASC"""
         )
+        cursor.execute(query)
         return [self._candidate(row) for row in cursor.fetchall()]
 
     def find_override(self, db, raw_name: str) -> Optional[CandidateItem]:
