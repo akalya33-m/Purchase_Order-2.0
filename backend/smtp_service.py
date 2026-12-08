@@ -1,15 +1,25 @@
+"""Build and send customer invoices and inventory alerts over SMTP."""
+
 import os
 import smtplib
 from html import escape
 from email.mime.text import MIMEText
 
+def _smtp_settings():
+    """Read the SMTP connection and sender settings from the environment."""
+    return (
+        os.getenv("SMTP_SERVER", "smtp.gmail.com"),
+        int(os.getenv("SMTP_PORT", "587")),
+        os.getenv("SENDER_EMAIL", "your-email@gmail.com"),
+        os.getenv("SENDER_PASSWORD", "your-app-password"),
+    )
+
+
 def send_invoice_email(recipient_email: str, customer_name: str, bill_number: str,
                        items: list, subtotal: float, total_gst: float, grand_total: float,
                        customer_id: str = "", gst_number: str = "", address: str = ""):
-    smtp_server = os.getenv("SMTP_SERVER", "smtp.gmail.com")
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    sender_email = os.getenv("SENDER_EMAIL", "your-email@gmail.com")
-    sender_password = os.getenv("SENDER_PASSWORD", "your-app-password")
+    """Send an HTML invoice containing customer, line-item, and tax totals."""
+    smtp_server, smtp_port, sender_email, sender_password = _smtp_settings()
 
     subject = f"Invoice Receipt #{bill_number} - Stationery Mart"
     safe_name = escape(str(customer_name or "Customer"))
@@ -17,6 +27,7 @@ def send_invoice_email(recipient_email: str, customer_name: str, bill_number: st
     safe_gst_number = escape(str(gst_number or "-"))
     safe_address = escape(str(address or "-"))
 
+    # Escape user/catalog text before inserting it into HTML email markup.
     item_rows = []
     for index, item in enumerate(items, start=1):
         item_name = escape(str(item.get("item_name", "")))
@@ -29,6 +40,7 @@ def send_invoice_email(recipient_email: str, customer_name: str, bill_number: st
             f"<td><strong>&#8377; {line_total:.2f}</strong></td></tr>"
         )
 
+    # Keep the receipt self-contained so mail clients can render it without assets.
     body = f"""<!doctype html>
 <html><body style="margin:0;background:#101010;color:#f5f5f5;font-family:Arial,sans-serif;">
 <div style="max-width:680px;margin:0 auto;padding:32px 28px;background:#101010;">
@@ -70,4 +82,44 @@ def send_invoice_email(recipient_email: str, customer_name: str, bill_number: st
         return True
     except Exception as e:
         print(f"Failed to send email: {e}")
+        return False
+
+
+def send_low_stock_email(recipient_email: str, items: list):
+    """Notify the configured owner when inventory reaches the low-stock limit."""
+    smtp_server, smtp_port, sender_email, sender_password = _smtp_settings()
+    item_rows = "".join(
+        f"<tr><td style=\"padding:8px;border:1px solid #ccc;\">{escape(str(item['item_name']))}</td>"
+        f"<td style=\"padding:8px;border:1px solid #ccc;\">{int(item['remaining_quantity'])}</td>"
+        f"<td style=\"padding:8px;border:1px solid #ccc;\">"
+        f"{'FINISHED' if int(item['remaining_quantity']) == 0 else 'LOW STOCK'}</td></tr>"
+        for item in items
+    )
+    body = f"""<!doctype html>
+<html><body style="font-family:Arial,sans-serif;color:#222;">
+<h2>Inventory Stock Alert</h2>
+<p>The following godown item(s) are at or below the low-stock threshold:</p>
+<table style="border-collapse:collapse;">
+    <thead><tr><th style="padding:8px;border:1px solid #ccc;text-align:left;">Item</th>
+    <th style="padding:8px;border:1px solid #ccc;text-align:left;">Remaining Quantity</th>
+    <th style="padding:8px;border:1px solid #ccc;text-align:left;">Status</th></tr></thead>
+    <tbody>{item_rows}</tbody>
+</table>
+</body></html>"""
+
+    msg = MIMEText(body, "html")
+    msg["From"] = sender_email
+    msg["To"] = recipient_email
+    msg["Subject"] = "Inventory Stock Alert - Low or Finished Items"
+
+    try:
+        server = smtplib.SMTP(smtp_server, smtp_port)
+        server.starttls()
+        server.login(sender_email, sender_password)
+        server.sendmail(sender_email, recipient_email, msg.as_string())
+        server.quit()
+        print(f"Low-stock email sent successfully to {recipient_email}")
+        return True
+    except Exception as e:
+        print(f"Failed to send low-stock email: {e}")
         return False
